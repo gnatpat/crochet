@@ -7,3 +7,6 @@ __pycache__/
 
 # Editor / OS
 .DS_Store
+
+# Secrets for `npd dev`
+.env
