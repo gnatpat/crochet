@@ -10,3 +10,4 @@ __pycache__/
 
 # Secrets for `npd dev`
 .env
+.npd-data/

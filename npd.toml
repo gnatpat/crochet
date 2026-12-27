@@ -38,15 +38,18 @@ strip_prefix = true
 
 [dev]
 # `npd dev --prefix` serves this under /crochet/ locally, reproducing nginx.
-start = "uv run uvicorn server:app --reload --host 127.0.0.1 --port $PORT"
+# CROCHET_DB in [env] applies to `npd dev` too; this points it back at the
+# checkout's own (gitignored) server/crochet.db.
+start = "env CROCHET_DB=crochet.db uv run uvicorn server:app --reload --host 127.0.0.1 --port $PORT"
 
-# No [env] and no [secrets]. CROCHET_DB defaults to "crochet.db", resolved
-# against the unit's working directory (server/), which is where the database
-# already lives. To move the data out of the clone later, copy it into npd's
-# data folder, then set CROCHET_DB = "$NPD_DATA_DIR/crochet.db" in [env] and
-# use the same path in [backup].
+[env]
+# In npd's data folder for the app (~/app-data/crochet), outside the clone, so
+# re-cloning never touches the data.
+CROCHET_DB = "$NPD_DATA_DIR/crochet.db"
 
 [backup]
-# Nightly, encrypted, to the server's restic storage. Under `sqlite`, not
-# `paths`, so SQLite makes the copy: a plain copy could be torn by a write.
-sqlite = ["server/crochet.db"]
+# Nightly, encrypted, to the server's restic storage. The whole data folder,
+# with the live database copied by SQLite itself: a plain copy could be torn
+# by a write.
+paths = ["$NPD_DATA_DIR"]
+sqlite = ["$NPD_DATA_DIR/crochet.db"]
