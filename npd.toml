@@ -42,5 +42,11 @@ start = "uv run uvicorn server:app --reload --host 127.0.0.1 --port $PORT"
 
 # No [env] and no [secrets]. CROCHET_DB defaults to "crochet.db", resolved
 # against the unit's working directory (server/), which is where the database
-# already lives. To move the data out of the clone later, set an absolute path
-# here — e.g. CROCHET_DB = "/home/nathan/app-data/crochet/crochet.db".
+# already lives. To move the data out of the clone later, copy it into npd's
+# data folder, then set CROCHET_DB = "$NPD_DATA_DIR/crochet.db" in [env] and
+# use the same path in [backup].
+
+[backup]
+# Nightly, encrypted, to the server's restic storage. Under `sqlite`, not
+# `paths`, so SQLite makes the copy: a plain copy could be torn by a write.
+sqlite = ["server/crochet.db"]
