@@ -15,6 +15,7 @@ from pydantic import Field
 from starlette.responses import JSONResponse
 
 import patterns
+import spike_files
 
 MCP_PATH = "/mcp"
 
@@ -69,6 +70,7 @@ def build(add_project: Callable[[str, str, str], dict]) -> MCPServer:
             raise ToolError(f"Not saved. {e}") from e
         return {"saved": name, "rows": checked.rows, "warnings": checked.warnings}
 
+    spike_files.add_to(mcp)  # THROWAWAY
     return mcp
 
 

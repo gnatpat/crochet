@@ -109,7 +109,7 @@ def t_endpoint():
 
         tools = {t["name"]: t for t in rpc(client, "tools/list").json()["result"]["tools"]}
         check({n: t["annotations"]["readOnlyHint"] for n, t in tools.items()} ==
-              {"get_pattern_syntax": True, "add_pattern": False}, "tools: the two, and which only reads")
+              {"get_pattern_syntax": True, "add_pattern": False, "test_file_upload": True}, "tools: the names, and which only reads")
         check(set(tools["add_pattern"]["inputSchema"]["properties"]) ==
               {"name", "pattern", "accept_count_mismatches"}, "add_pattern: arguments (and no key)")
 
