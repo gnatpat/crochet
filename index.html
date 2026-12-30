@@ -64,7 +64,7 @@
     .proj-meta { font-size: 13px; color: var(--muted); font-weight: 400; margin-top: 2px; }
 
     /* Forms */
-    input[type=text], textarea {
+    input[type=text], input[type=search], textarea {
       width: 100%; padding: 12px; border-radius: 8px;
       border: 1px solid var(--card-hi); background: var(--card); color: var(--fg);
       font: inherit;
@@ -210,12 +210,34 @@
     }
     .drawer .btn { width: 100%; text-align: left; }
     .drawer h3 { margin: 0; }
+    .drawer .file-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+    /* Attachment viewer, over the counting screen */
+    .viewer { position: fixed; inset: 0; z-index: 20; background: var(--bg); display: flex; flex-direction: column;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+    .viewer-bar, .viewer-find { display: flex; align-items: center; gap: 2px; padding: 4px 6px;
+      background: var(--card); border-bottom: 1px solid var(--card-hi); }
+    .viewer .icon-btn { min-width: 40px; min-height: 40px; text-align: center; text-decoration: none; }
+    .viewer-name { flex: 1; min-width: 0; font: inherit; font-weight: 600; color: var(--fg); background: none;
+      border: 0; text-overflow: ellipsis; }
+    .viewer-name option { background: var(--card); color: var(--fg); }
+    .viewer-find input { flex: 1; min-width: 0; }
+    .viewer-body { position: relative; flex: 1; min-height: 0; background: var(--card-hi); }
+    .viewer-scroll { position: absolute; inset: 0; overflow: auto; touch-action: pan-x pan-y; outline: none;
+      overscroll-behavior: contain; }
+    .viewer-image { display: block; max-width: none; }
+    .viewer-message { padding: 32px 24px; text-align: center; color: var(--muted); }
+    .viewer-page { position: absolute; bottom: calc(12px + env(safe-area-inset-bottom)); left: 50%;
+      transform: translateX(-50%); background: rgba(0,0,0,0.65); color: #fff; font-size: 13px;
+      padding: 3px 10px; border-radius: 999px; pointer-events: none; }
+    .viewer-page:empty { display: none; }
   </style>
 </head>
 <body>
   <div id="app"></div>
   <script src="lib.js"></script>
   <script src="convert-prompt.js"></script>
+  <script src="attachments.js"></script>
   <script>
   (function () {
     'use strict';
@@ -443,6 +465,7 @@
       const cfg = loadSyncCfg();
       if (!syncEnabled(cfg)) { setSyncStatus('off'); return { skipped: true }; }
       setSyncStatus('syncing');
+      const filesVersion = attachments.version();
       try {
         const url = cfg.server.replace(/\/$/, '') + '/api/sync';
         const res = await fetch(url, {
@@ -456,6 +479,7 @@
         }
         const data = await res.json();
         applyMerged(data.projects || []);
+        attachments.receive(data.attachments, filesVersion);
         cfg.lastSyncAt = Date.now(); cfg.lastError = null; saveSyncCfg(cfg);
         setSyncStatus('synced');
         // Re-render list view if we're on it
@@ -501,6 +525,8 @@
       if (hex) d.style.background = hex; else d.classList.add('empty');
       return d;
     }
+
+    const attachments = createAttachments({ el, clear, makeScrim, loadSyncCfg, syncEnabled, syncNow, navigate });
 
     // ---- Routing ----
     function route() { return location.hash || '#/'; }
@@ -896,6 +922,7 @@
 
       function onKey(e) {
         if (e.target.matches('input, textarea')) return;
+        if (document.querySelector('.scrim, .viewer')) return;  // something is open on top
         if (e.code === 'Space' || e.code === 'Enter') {
           e.preventDefault();
           doPress();
@@ -910,9 +937,12 @@
       document.addEventListener('keydown', onKey);
       cleanupFns.push(() => document.removeEventListener('keydown', onKey));
 
+      const filesBtn = attachments.button(project.id);
+      cleanupFns.push(filesBtn.cleanup);
       const header = el('header', null,
         el('button', { class: 'icon-btn', onclick: () => navigate('#/') }, '←'),
         el('h1', null, project.name),
+        filesBtn.el,
         el('button', { class: 'icon-btn', title: 'Menu', onclick: () => openMenu(project, parsed) }, '☰')
       );
       clear(app);
@@ -924,6 +954,8 @@
 
     // ---- Drawer / menu ----
     function makeScrim() {
+      // Or Space would press the button behind that opened this.
+      if (document.activeElement) document.activeElement.blur();
       const scrim = el('div', { class: 'scrim' });
       scrim.onclick = (e) => { if (e.target === scrim) document.body.removeChild(scrim); };
       return scrim;
@@ -935,6 +967,7 @@
         el('h3', null, 'Menu'),
         el('button', { class: 'btn secondary', onclick: () => { close(); jumpDialog(project, parsed); } }, 'Jump to row…'),
         el('button', { class: 'btn secondary', onclick: () => { close(); editPattern(project); } }, 'Edit pattern'),
+        el('button', { class: 'btn secondary', onclick: () => { close(); attachments.openDrawer(project.id); } }, '📎 Attachments…'),
         el('button', { class: 'btn secondary', onclick: () => { close(); navigate('#/'); } }, 'Back to projects'),
         el('button', { class: 'btn', onclick: close }, 'Close')
       );
@@ -1487,6 +1520,9 @@
       else if (h === '#/settings') renderSettings();
       else if (h.startsWith('#/p/')) renderTracker(h.slice(4));
       else navigate('#/');
+    }
+    if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+      navigator.serviceWorker.register('sw.js').catch(() => {});  // only costs offline use
     }
     maybeImportFromURL();
     render();

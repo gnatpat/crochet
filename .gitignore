@@ -11,3 +11,6 @@ __pycache__/
 # Secrets for `npd dev`
 .env
 .npd-data/
+
+# Attachments, when run from the checkout
+server/files/

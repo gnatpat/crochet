@@ -7,5 +7,13 @@ To connect ChatGPT, open Sync settings in the app, copy the link under "Connect
 ChatGPT", and add it in ChatGPT as a custom connector (MCP server) with no
 authentication. The link contains your sync key, so keep it private.
 
+Attachments: 📎 on the counting screen opens a pattern's PDFs and photos in the
+app, where you last left off. Add them there, or let ChatGPT attach the PDF along
+with the pattern. They need sync turned on, can be 30 MB each, and still open
+without signal once they have been opened on that device.
+
+vendor/ holds PDF.js (pdfjs-dist, legacy build). To update it, copy the same files
+into a folder named for the new version and change PDFJS in attachments.js.
+
 Tests: npd check runs them all (listed in npd.toml). They also run on every push
 to main, which only deploys if they pass.

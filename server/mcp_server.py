@@ -1,26 +1,55 @@
 """
 The MCP server ChatGPT (or another chat app) connects to, at /mcp/<sync key>.
-It can add patterns and nothing else, so it can't damage a project in progress.
+It can add patterns, name the ones there are and attach files to them. It can't
+change or delete anything, so it can't damage a project in progress.
 """
 import logging
 import re
-from typing import Annotated, Callable
+from typing import Annotated, Any, Callable
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, WithJsonSchema
 from starlette.responses import JSONResponse
 
 import patterns
+import remote_file
+import store
 
 MCP_PATH = "/mcp"
 
 
-def build(add_project: Callable[[str, str, str], dict]) -> MCPServer:
-    """add_project(sync_key, name, raw_text) saves a project, or raises ValueError."""
+# What ChatGPT needs to see to hand over a file from the chat, together with the
+# openai/fileParams metadata: https://developers.openai.com/apps-sdk/reference
+FILE_SCHEMA = {
+    "type": "object",
+    "properties": {k: {"type": "string"} for k in ("download_url", "file_id", "mime_type", "file_name")},
+    "required": ["download_url", "file_id"],
+    "additionalProperties": False,
+}
+FILE_META = {"openai/fileParams": ["file"]}
+
+
+def attach(key: str, project_id: str, file: Any) -> dict:
+    """Fetch a file ChatGPT passed and attach it; StoreError if it can't be."""
+    if not isinstance(file, dict) or not isinstance(file.get("download_url"), str):
+        raise store.StoreError("The file itself didn't arrive, only a mention of it.", 400)
+    path = store.new_temp_file()
+    try:
+        remote_file.download(file["download_url"], path)
+        return store.add_attachment(key, project_id, str(file.get("file_name") or "Pattern"), path)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def sync_key(ctx: Context) -> str:
+    return ctx.request_context.request.scope["sync_key"]
+
+
+def build() -> MCPServer:
     mcp = MCPServer("Crochet tracker")
 
     @mcp.tool(title="Get the pattern syntax",
@@ -30,7 +59,7 @@ def build(add_project: Callable[[str, str, str], dict]) -> MCPServer:
         rules and examples. Read this before converting a pattern for add_pattern."""
         return patterns.syntax_guide()
 
-    @mcp.tool(title="Add a crochet pattern",
+    @mcp.tool(title="Add a crochet pattern", meta=FILE_META,
               annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                           idempotent_hint=True, open_world_hint=False))
     def add_pattern(
@@ -41,12 +70,17 @@ def build(add_project: Callable[[str, str, str], dict]) -> MCPServer:
         accept_count_mismatches: Annotated[bool, Field(description=(
             "Save even though some rows' stitch counts don't add up. Only when you have checked "
             "those rows against the source and the source itself is inconsistent."))] = False,
+        file: Annotated[Any, WithJsonSchema(FILE_SCHEMA), Field(
+            description="The PDF or photo the pattern came from, if the user attached one to this chat.",
+            # "default": null would contradict the schema's "type": "object"
+            json_schema_extra=lambda schema: schema.pop("default", None))] = None,
     ) -> dict:
         """Add a crochet pattern the user gave you (a PDF, photo, link or text) to their
         tracker as a new project.
 
         Call get_pattern_syntax first, then convert the whole pattern: every piece,
-        round and note. The syntax uses US stitch names, so translate a pattern
+        round and note. If it came from a PDF or photo in this chat, pass that as file,
+        so the user can look things up in the original. The syntax uses US stitch names, so translate a pattern
         written in UK terms. If this reports problems, nothing was saved: fix those
         lines against the source and call it again. Tell the user about any warnings
         in the result, and anything you were unsure how to convert. The pattern shows
@@ -63,11 +97,48 @@ def build(add_project: Callable[[str, str, str], dict]) -> MCPServer:
                 "Not saved. These rows' stitch counts don't add up. Check each against the source: "
                 "fix it if the conversion is wrong, or if the source itself is inconsistent, call "
                 "again with accept_count_mismatches=true.\n" + "\n".join(checked.warnings))
+        key = sync_key(ctx)
         try:
-            add_project(ctx.request_context.request.scope["sync_key"], name, pattern)
-        except ValueError as e:
+            project = store.add_project(key, name, pattern)
+        except store.StoreError as e:
             raise ToolError(f"Not saved. {e}") from e
-        return {"saved": name, "rows": checked.rows, "warnings": checked.warnings}
+        out = {"saved": name, "pattern_id": project["id"], "rows": checked.rows, "warnings": checked.warnings}
+        if file is not None:
+            try:
+                out["attached"] = attach(key, project["id"], file)["name"]
+            except store.StoreError as e:
+                out["file_problem"] = (f"The pattern is saved, but its file isn't attached. {e} "
+                                       "Try attach_file once, then tell the user if it still fails.")
+        return out
+
+    @mcp.tool(title="List crochet patterns",
+              annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def list_patterns(ctx: Context) -> dict:
+        """The names and ids of the patterns in the user's tracker, most recently used
+        first, with the files attached to each. Use it to find the pattern_id for
+        attach_file."""
+        key = sync_key(ctx)
+        files = store.attachments(key)
+        projects = [p for p in store.load_projects(key) if not p.get("deletedAt")]
+        projects.sort(key=lambda p: p.get("lastOpenedAt") or 0, reverse=True)
+        return {"patterns": [{"pattern_id": p["id"], "name": p["name"],
+                              "files": [f["name"] for f in files.get(p["id"], [])]} for p in projects]}
+
+    @mcp.tool(title="Attach a file to a pattern", meta=FILE_META,
+              annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                          idempotent_hint=True, open_world_hint=False))
+    def attach_file(
+        ctx: Context,
+        pattern_id: Annotated[str, Field(max_length=128, description="From list_patterns or add_pattern.")],
+        file: Annotated[Any, WithJsonSchema(FILE_SCHEMA), Field(description="The PDF or photo from this chat.")],
+    ) -> dict:
+        """Attach a PDF or photo the user gave you in this chat to a pattern already in
+        their tracker, so they can look things up in it while they work. One file per
+        call. If it isn't clear which pattern they mean, ask."""
+        try:
+            return {"attached": attach(sync_key(ctx), pattern_id, file)["name"]}
+        except store.StoreError as e:
+            raise ToolError(f"Not attached. {e}") from e
 
     return mcp
 
@@ -106,13 +177,15 @@ class McpRoute:
                            receive, send)
 
 
-class HideSyncKey(logging.Filter):
-    """uvicorn's access log writes every URL to the journal; mask the sync key."""
+class HideSecrets(logging.Filter):
+    """uvicorn's access log writes every URL to the journal; mask sync keys and
+    file ids, either of which opens something."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) == 5:
             url = re.sub(r"^/mcp/[^?]+", MCP_PATH + "/***", str(args[2]))
+            url = re.sub(r"^/api/files/[^?]+", "/api/files/***", url)
             url = re.sub(r"(syncKey=)[^&]*", r"\1***", url)
             record.args = (*args[:2], url, *args[3:])
         return True

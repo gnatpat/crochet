@@ -6,14 +6,13 @@ import os
 import sys
 import tempfile
 
-tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-tmp_db.close()
-os.environ["CROCHET_DB"] = tmp_db.name
+os.environ["CROCHET_DB"] = os.path.join(tempfile.mkdtemp(), "crochet.db")
 os.environ["CROCHET_NO_STATIC"] = "1"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
 import server as srv  # noqa: E402
+import store  # noqa: E402
 
 client = TestClient(srv.app)
 
@@ -27,9 +26,9 @@ def check(cond, msg):
 def t_merge():
     a = [{"id": "1", "updatedAt": 100, "name": "old"}]
     b = [{"id": "1", "updatedAt": 200, "name": "new"}]
-    check(srv.merge(a, b)[0]["name"] == "new", "merge: newer client wins")
-    check(srv.merge(b, a)[0]["name"] == "new", "merge: newer server wins (client older)")
-    out = srv.merge(a, [{"id": "2", "updatedAt": 1, "name": "fresh"}])
+    check(store.merge(a, b)[0]["name"] == "new", "merge: newer client wins")
+    check(store.merge(b, a)[0]["name"] == "new", "merge: newer server wins (client older)")
+    out = store.merge(a, [{"id": "2", "updatedAt": 1, "name": "fresh"}])
     ids = sorted(p["id"] for p in out)
     check(ids == ["1", "2"], "merge: union of ids")
 

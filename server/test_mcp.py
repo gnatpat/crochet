@@ -9,14 +9,14 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-tmp_db.close()
-os.environ["CROCHET_DB"] = tmp_db.name
+os.environ["CROCHET_DB"] = os.path.join(tempfile.mkdtemp(), "crochet.db")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
 import patterns  # noqa: E402
+import remote_file  # noqa: E402
 import server as srv  # noqa: E402
+import store  # noqa: E402
 
 results = []
 def check(cond, msg):
@@ -55,31 +55,31 @@ def project(id, **kw):
 
 def t_saves():
     key = "save_key_" + "c" * 16
-    check(not srv.known_key(key), "known_key: false before the first sync")
-    srv.update_projects(key, lambda ps: ps)
-    check(srv.known_key(key), "known_key: true once synced")
+    check(not store.known_key(key), "known_key: false before the first sync")
+    store.update_projects(key, lambda ps: ps)
+    check(store.known_key(key), "known_key: true once synced")
     def one(i):
         if i % 2:
-            srv.add_project(key, f"add {i}", GOOD)
+            store.add_project(key, f"add {i}", GOOD)
         else:
-            srv.update_projects(key, lambda ps: srv.merge(ps, [project(f"sync {i}")]))
+            store.update_projects(key, lambda ps: store.merge(ps, [project(f"sync {i}")]))
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(one, range(40)))
-    check(len(srv.load_projects(key)) == 40, "parallel adds and syncs on one key lose nothing")
-    first = srv.add_project(key, "Otto", GOOD)
-    again = srv.add_project(key, "Otto", GOOD)
-    check(first["id"] == again["id"] and len(srv.load_projects(key)) == 41, "adding the same thing twice is one project")
+    check(len(store.load_projects(key)) == 40, "parallel adds and syncs on one key lose nothing")
+    first = store.add_project(key, "Otto", GOOD)
+    again = store.add_project(key, "Otto", GOOD)
+    check(first["id"] == again["id"] and len(store.load_projects(key)) == 41, "adding the same thing twice is one project")
     srv.SyncRequest(projects=[first])
     check(first["cursor"] == {"blockIndex": 0, "stepIndex": 0, "markerPending": False, "history": []},
           "a new project starts at the beginning")
-    srv.update_projects(key, lambda ps: srv.merge(ps, [{**first, "deletedAt": 9**15, "updatedAt": 9**15}]))
-    check(srv.add_project(key, "Otto", GOOD)["id"] != first["id"], "a deleted project can be added again")
-    srv.update_projects(key, lambda ps: [project(str(i)) for i in range(srv.MAX_PROJECTS)])
+    store.update_projects(key, lambda ps: store.merge(ps, [{**first, "deletedAt": 9**15, "updatedAt": 9**15}]))
+    check(store.add_project(key, "Otto", GOOD)["id"] != first["id"], "a deleted project can be added again")
+    store.update_projects(key, lambda ps: [project(str(i)) for i in range(store.MAX_PROJECTS)])
     try:
-        srv.add_project(key, "one more", GOOD)
+        store.add_project(key, "one more", GOOD)
         check(False, "full: refused")
     except ValueError:
-        check(len(srv.load_projects(key)) == srv.MAX_PROJECTS, "full: refused, nothing saved")
+        check(len(store.load_projects(key)) == store.MAX_PROJECTS, "full: refused, nothing saved")
 
 t_saves()
 
@@ -109,9 +109,17 @@ def t_endpoint():
 
         tools = {t["name"]: t for t in rpc(client, "tools/list").json()["result"]["tools"]}
         check({n: t["annotations"]["readOnlyHint"] for n, t in tools.items()} ==
-              {"get_pattern_syntax": True, "add_pattern": False}, "tools: the two, and which only reads")
+              {"get_pattern_syntax": True, "add_pattern": False, "list_patterns": True, "attach_file": False},
+              "tools: their names, and which only read")
+        for t in ("add_pattern", "attach_file"):
+            f = tools[t]["inputSchema"]["properties"]["file"]
+            check(tools[t]["_meta"] == {"openai/fileParams": ["file"]} and f["required"] == ["download_url", "file_id"]
+                  and set(f["properties"]) == {"download_url", "file_id", "mime_type", "file_name"}
+                  and "default" not in f,
+                  f"{t}: declares its file the way ChatGPT needs")
+        check("file" not in tools["add_pattern"]["inputSchema"]["required"], "add_pattern: the file is optional")
         check(set(tools["add_pattern"]["inputSchema"]["properties"]) ==
-              {"name", "pattern", "accept_count_mismatches"}, "add_pattern: arguments (and no key)")
+              {"name", "pattern", "accept_count_mismatches", "file"}, "add_pattern: arguments (and no key)")
 
         err, text = call(client, "get_pattern_syntax")
         check(not err and "DSL GRAMMAR" in text, "get_pattern_syntax returns the guide")
@@ -138,6 +146,45 @@ def t_endpoint():
               "two connectors at once each write to their own key")
 
 t_endpoint()
+
+
+def t_files():
+    def fake(url, dest):
+        if "broken" in url:
+            raise store.StoreError("Downloading the file failed (HTTP 403).", 400)
+        dest.write_bytes(b"%PDF-1.4 " + url.encode())
+    real, remote_file.download = remote_file.download, fake
+    file = lambda what: {"download_url": f"https://x/{what}", "file_id": "file_1", "file_name": f"{what}.pdf"}
+    key = "file_key_" + "f" * 16
+    with TestClient(srv.app) as client:
+        synced(client, key)
+        err, text = call(client, "add_pattern", key=key, name="Crow", pattern=GOOD, file=file("crow"))
+        crow = json.loads(text)
+        check(not err and crow["attached"] == "crow.pdf", "add_pattern: attaches the file")
+        err, text = call(client, "add_pattern", key=key, name="Fox", pattern=GOOD, file=file("broken"))
+        fox = json.loads(text)
+        check(not err and "403" in fox["file_problem"] and "attached" not in fox, "file fails: pattern saved, problem reported")
+        err, text = call(client, "attach_file", key=key, pattern_id=fox["pattern_id"], file=file("fox"))
+        check(not err and "fox.pdf" in text, "attach_file: to a pattern already there")
+        call(client, "attach_file", key=key, pattern_id=fox["pattern_id"], file=file("fox"))
+        listed = json.loads(call(client, "list_patterns", key=key)[1])["patterns"]
+        check(sorted((p["name"], p["files"]) for p in listed) == [("Crow", ["crow.pdf"]), ("Fox", ["fox.pdf"])],
+              "list_patterns: names and files, a retry adds nothing")
+        check("rawText" not in str(listed), "list_patterns: names only")
+        check(call(client, "attach_file", key=key, pattern_id="nope", file=file("x"))[0], "unknown pattern: refused")
+        check(call(client, "attach_file", key=KEY, pattern_id=fox["pattern_id"], file=file("x"))[0], "another key's pattern: refused")
+        check(call(client, "attach_file", key=key, pattern_id=fox["pattern_id"], file="file_123")[0], "only a file id: refused")
+    remote_file.download = real
+    for url in ("http://example.com/a.pdf", "https://localhost/a", "https://127.0.0.1/a", "https://169.254.169.254/a",
+                "https://[::1]/a", "https://example.com:8152/a", "file:///etc/passwd", "nonsense"):
+        path = store.new_temp_file()
+        try:
+            remote_file.download(url, path)
+            check(False, f"download {url}: refused")
+        except store.StoreError:
+            check(not path.exists(), f"download {url}: refused")
+
+t_files()
 
 
 def t_log():

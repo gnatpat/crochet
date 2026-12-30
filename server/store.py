@@ -1,0 +1,261 @@
+"""
+Everything kept on disk: each sync key's patterns (one JSON blob per key, merged
+last-write-wins per pattern) and the files attached to them.
+
+Attachments have their own table rather than living in the blob: a phone that
+hasn't seen a new file yet would otherwise erase it by saving a stitch.
+"""
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable, Optional
+
+DB_PATH = os.environ.get("CROCHET_DB", "crochet.db")
+FILES_DIR = Path(os.environ.get("CROCHET_FILES") or Path(DB_PATH).resolve().parent / "files")
+
+MAX_PROJECTS = 1000
+MAX_BLOB_BYTES = 10 * 1024 * 1024
+MAX_FILE_BYTES = 30 * 1024 * 1024
+MAX_FILES_PER_PROJECT = 20
+MAX_KEY_BYTES = 1024 ** 3
+# Anyone can make up a sync key, so this is what keeps the disk from filling.
+MAX_TOTAL_BYTES = 5 * 1024 ** 3
+
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
+FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+class StoreError(ValueError):
+    """Refused, with a message for the user and the HTTP status that fits."""
+
+    def __init__(self, message: str, status: int = 413):
+        super().__init__(message)
+        self.status = status
+
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init():
+    FILES_DIR.mkdir(parents=True, exist_ok=True)
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+              sync_key   TEXT PRIMARY KEY,
+              data       TEXT NOT NULL,
+              updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS attachments (
+              id         TEXT PRIMARY KEY,
+              sync_key   TEXT NOT NULL,
+              project_id TEXT NOT NULL,
+              name       TEXT NOT NULL,
+              type       TEXT NOT NULL,
+              size       INTEGER NOT NULL,
+              sha256     TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              UNIQUE (sync_key, project_id, sha256)
+            )
+            """
+        )
+
+
+# --- patterns ---
+
+def _read(conn: sqlite3.Connection, key: str) -> list[dict]:
+    row = conn.execute("SELECT data FROM users WHERE sync_key = ?", (key,)).fetchone()
+    if not row:
+        return []
+    try:
+        return json.loads(row["data"]).get("projects", [])
+    except json.JSONDecodeError:
+        return []
+
+
+def load_projects(key: str) -> list[dict]:
+    with db() as conn:
+        return _read(conn, key)
+
+
+def known_key(key: str) -> bool:
+    if not KEY_RE.match(key):
+        return False
+    with db() as conn:
+        return conn.execute("SELECT 1 FROM users WHERE sync_key = ?", (key,)).fetchone() is not None
+
+
+def update_projects(key: str, change: Callable[[list[dict]], list[dict]]) -> list[dict]:
+    """Replace a key's projects with change(projects), as one transaction: the
+    write lock is taken before reading, so nothing saved in between is lost.
+    The files of deleted projects go with them."""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        projects = change(_read(conn, key))
+        data = json.dumps({"projects": projects}, ensure_ascii=False)
+        if len(data.encode("utf-8")) > MAX_BLOB_BYTES:
+            raise StoreError("Sync payload too large")
+        conn.execute(
+            """
+            INSERT INTO users (sync_key, data, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(sync_key) DO UPDATE SET
+              data = excluded.data, updated_at = excluded.updated_at
+            """,
+            (key, data, int(time.time() * 1000)),
+        )
+        deleted = {p["id"] for p in projects if p.get("deletedAt")}
+        orphans = [r["id"] for r in conn.execute(
+            "SELECT id, project_id FROM attachments WHERE sync_key = ?", (key,)) if r["project_id"] in deleted]
+        conn.executemany("DELETE FROM attachments WHERE id = ?", [(id,) for id in orphans])
+    for id in orphans:
+        (FILES_DIR / id).unlink(missing_ok=True)
+    return projects
+
+
+def merge(server_projects: list[dict], client_projects: list[dict]) -> list[dict]:
+    """Last-write-wins per project id, comparing updatedAt."""
+    by_id: dict[str, dict] = {p["id"]: p for p in server_projects}
+    for cp in client_projects:
+        existing = by_id.get(cp["id"])
+        if not existing or cp.get("updatedAt", 0) > existing.get("updatedAt", 0):
+            by_id[cp["id"]] = cp
+    return list(by_id.values())
+
+
+def add_project(key: str, name: str, raw_text: str) -> dict:
+    """Add a new project at its first stitch. Adding the same one again (a chat
+    app retrying) returns the first. Raises StoreError if there is no room."""
+    now = int(time.time() * 1000)
+    project = {
+        "id": secrets.token_hex(8), "name": name, "rawText": raw_text,
+        # lib.js initialState()
+        "cursor": {"blockIndex": 0, "stepIndex": 0, "markerPending": False, "history": []},
+        "createdAt": now, "lastOpenedAt": now, "updatedAt": now, "deletedAt": None,
+    }
+
+    def add(projects: list[dict]) -> list[dict]:
+        nonlocal project
+        for p in projects:
+            if not p.get("deletedAt") and (p["name"], p["rawText"]) == (name, raw_text):
+                project = p
+                return projects
+        # One over the limit and every later sync from the phone would be rejected.
+        if len(projects) >= MAX_PROJECTS:
+            raise StoreError("The tracker is full.")
+        return projects + [project]
+
+    update_projects(key, add)
+    return project
+
+
+# --- attachments ---
+
+def sniff(head: bytes) -> str:
+    """The file's type from its first bytes: what it claims to be isn't trusted,
+    since it is served from the app's own address."""
+    if b"%PDF-" in head[:1024]:
+        return "application/pdf"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"mif1", b"msf1", b"hevc"):
+        raise StoreError("HEIC photos can't be shown in most browsers. Save it as a JPEG first.", 415)
+    raise StoreError("Only PDFs and photos (JPEG, PNG, WebP or GIF) can be attached.", 415)
+
+
+def new_temp_file() -> Path:
+    return FILES_DIR / f"tmp-{secrets.token_hex(16)}"
+
+
+def _public(row: sqlite3.Row) -> dict:
+    return {k: row[k] for k in ("id", "name", "type", "size")}
+
+
+def attachments(key: str) -> dict[str, list[dict]]:
+    """A key's files by project id, oldest first."""
+    out: dict[str, list[dict]] = {}
+    with db() as conn:
+        for r in conn.execute("SELECT * FROM attachments WHERE sync_key = ? ORDER BY created_at, rowid", (key,)):
+            out.setdefault(r["project_id"], []).append(_public(r))
+    return out
+
+
+def add_attachment(key: str, project_id: str, name: str, path: Path) -> dict:
+    """Attach the file at `path` (from new_temp_file), which is moved or removed.
+    The same content twice on one project is one attachment."""
+    try:
+        size = path.stat().st_size
+        if size > MAX_FILE_BYTES:
+            raise StoreError(f"That file is over {MAX_FILE_BYTES // 1024 ** 2} MB.")
+        with path.open("rb") as f:
+            type = sniff(f.read(1024))
+            f.seek(0)
+            sha256 = hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") \
+                else hashlib.sha256(f.read()).hexdigest()
+        name = re.sub(r"[\x00-\x1f\x7f/\\]", "", name).strip()[-200:] or "attachment"
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not any(p["id"] == project_id and not p.get("deletedAt") for p in _read(conn, key)):
+                raise StoreError("That pattern isn't on the server.", 404)
+            mine = conn.execute("SELECT * FROM attachments WHERE sync_key = ? AND project_id = ?",
+                                (key, project_id)).fetchall()
+            for r in mine:
+                if r["sha256"] == sha256:
+                    return _public(r)
+            if len(mine) >= MAX_FILES_PER_PROJECT:
+                raise StoreError(f"A pattern can have {MAX_FILES_PER_PROJECT} files.")
+            used = conn.execute("SELECT COALESCE(SUM(size), 0), COALESCE(SUM(size) FILTER (WHERE sync_key = ?), 0) "
+                                "FROM attachments", (key,)).fetchone()
+            if used[0] + size > MAX_TOTAL_BYTES or used[1] + size > MAX_KEY_BYTES:
+                raise StoreError("There's no room left for files.")
+            id = secrets.token_hex(16)
+            conn.execute("INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (id, key, project_id, name, type, size, sha256, int(time.time() * 1000)))
+            path.replace(FILES_DIR / id)
+        return {"id": id, "name": name, "type": type, "size": size}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def remove_attachment(key: str, id: str) -> bool:
+    with db() as conn:
+        removed = conn.execute("DELETE FROM attachments WHERE id = ? AND sync_key = ?", (id, key)).rowcount > 0
+    if removed:
+        (FILES_DIR / id).unlink(missing_ok=True)
+    return removed
+
+
+def find_file(id: str) -> Optional[dict]:
+    """A file by id alone: the id is random and unguessable, so it is the
+    credential, and a link to a file never needs the sync key in it."""
+    if not FILE_ID_RE.match(id):
+        return None
+    with db() as conn:
+        row = conn.execute("SELECT * FROM attachments WHERE id = ?", (id,)).fetchone()
+    return {**_public(row), "path": FILES_DIR / id} if row else None
+
+
+init()
