@@ -10,6 +10,16 @@ name = "crochet"
 # repo root, served by the FastAPI app itself from CROCHET_STATIC, which
 # defaults to the parent of server/.
 
+[check]
+# Every push runs these on GitHub first; a failure stops the deploy. Run the
+# same ones here with `npd check`.
+steps = [
+  "node tests.js",
+  "uv run --directory server --group dev test_server.py",
+  "uv run --directory server --group dev test_mcp.py",
+]
+tools = { node = "24", uv = "0.13.0" }
+
 [service]
 workdir = "server"
 start = "uv run uvicorn server:app --host 127.0.0.1 --port $PORT"

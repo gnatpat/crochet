@@ -7,5 +7,5 @@ To connect ChatGPT, open Sync settings in the app, copy the link under "Connect
 ChatGPT", and add it in ChatGPT as a custom connector (MCP server) with no
 authentication. The link contains your sync key, so keep it private.
 
-Tests: node tests.js, and in server/, uv run --group dev test_server.py and
-uv run --group dev test_mcp.py.
+Tests: npd check runs them all (listed in npd.toml). They also run on every push
+to main, which only deploys if they pass.

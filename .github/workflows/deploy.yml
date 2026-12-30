@@ -1,5 +1,5 @@
-# Redeploys crochet on natpat.net after a push to main.
-# See "Deploy on push" in https://github.com/gnatpat/npd
+# After a push to main: runs the [check] steps in npd.toml, then redeploys crochet
+# on natpat.net if they passed. See "Deploy on push" and "Checks" in https://github.com/gnatpat/npd
 name: deploy
 on: [push, workflow_dispatch]
 jobs:
