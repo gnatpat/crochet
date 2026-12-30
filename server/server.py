@@ -47,6 +47,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from natpat_kit import McpRoute
 from pydantic import BaseModel, Field
 
 import mcp_server
@@ -90,7 +91,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["X-Sync-Key", "Content-Type"],
 )
-app.add_middleware(mcp_server.McpRoute, mcp=mcp_server.build(), known_key=store.known_key)
+app.add_middleware(McpRoute, server=mcp_server.build(), tokens=mcp_server.SyncKeys())
 logging.getLogger("uvicorn.access").addFilter(mcp_server.HideSecrets())
 
 

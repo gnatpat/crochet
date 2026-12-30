@@ -5,22 +5,18 @@ change or delete anything, so it can't damage a project in progress.
 """
 import logging
 import re
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
+from natpat_kit import person
 from pydantic import Field, WithJsonSchema
-from starlette.responses import JSONResponse
 
 import patterns
 import remote_file
 import store
-
-MCP_PATH = "/mcp"
-
 
 # What ChatGPT needs to see to hand over a file from the chat, together with the
 # openai/fileParams metadata: https://developers.openai.com/apps-sdk/reference
@@ -46,7 +42,7 @@ def attach(key: str, project_id: str, file: Any) -> dict:
 
 
 def sync_key(ctx: Context) -> str:
-    return ctx.request_context.request.scope["sync_key"]
+    return person(ctx.request_context.request)
 
 
 def build() -> MCPServer:
@@ -143,49 +139,22 @@ def build() -> MCPServer:
     return mcp
 
 
-class McpRoute:
-    """Pure ASGI: sends /mcp/<sync key> to the MCP app, ahead of the app's own
-    routes. The key is in the path because ChatGPT can't send it in a header."""
+class SyncKeys:
+    """Tells natpat-kit's McpRoute whose key a connector sent. The key is all
+    there is to a user, so it is also who they are."""
 
-    def __init__(self, app, mcp: MCPServer, known_key: Callable[[str], bool]):
-        self.app = app
-        self.mcp = mcp
-        self.known_key = known_key
-        self.mcp_app = None
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "lifespan":
-            # Built per lifespan: its session manager runs once per instance.
-            # Stateless + plain JSON: nothing to lose on restart, no SSE for nginx
-            # to buffer. Host checking off: nginx forwards the public Host header.
-            self.mcp_app = self.mcp.streamable_http_app(
-                streamable_http_path=MCP_PATH, stateless_http=True, json_response=True,
-                transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-            await self.mcp_app(scope, receive, send)
-            return
-        path = scope.get("path", "")
-        if scope["type"] != "http" or not (path == MCP_PATH or path.startswith(MCP_PATH + "/")):
-            await self.app(scope, receive, send)
-            return
-        key = path[len(MCP_PATH):].strip("/")
-        if not self.known_key(key):
-            # No WWW-Authenticate: it would send clients looking for an OAuth server.
-            await JSONResponse({"detail": "Unknown sync key. Copy the link from the app's Sync settings."},
-                               status_code=401)(scope, receive, send)
-            return
-        await self.mcp_app({**scope, "path": MCP_PATH, "raw_path": MCP_PATH.encode(), "sync_key": key},
-                           receive, send)
+    def who(self, key: str) -> str | None:
+        return key if store.known_key(key) else None
 
 
 class HideSecrets(logging.Filter):
     """uvicorn's access log writes every URL to the journal; mask sync keys and
-    file ids, either of which opens something."""
+    file ids, either of which opens something. McpRoute masks connector links."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) == 5:
-            url = re.sub(r"^/mcp/[^?]+", MCP_PATH + "/***", str(args[2]))
-            url = re.sub(r"^/api/files/[^?]+", "/api/files/***", url)
+            url = re.sub(r"^/api/files/[^?]+", "/api/files/***", str(args[2]))
             url = re.sub(r"(syncKey=)[^&]*", r"\1***", url)
             record.args = (*args[:2], url, *args[3:])
         return True

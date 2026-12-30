@@ -2,13 +2,14 @@
 name = "crochet-server"
 version = "0.1.0"
 description = "Sync server for the crochet tracker"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110,<1.0",
     "uvicorn[standard]>=0.27",
     "pydantic>=2.5",
     "mcp==2.3.0",
     "quickjs-ng>=0.18.0.2",
+    "natpat-kit",
 ]
 
 [dependency-groups]
@@ -19,3 +20,6 @@ dev = [
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+natpat-kit = { git = "https://github.com/gnatpat/natpat-kit" }

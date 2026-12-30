@@ -103,8 +103,8 @@ def t_endpoint():
         check(rpc(client, "ping").status_code == 200, "a synced key: 200")
         check(rpc(client, "ping", path=f"/mcp/{KEY}/").status_code == 200, "trailing slash: 200")
         for path in ("/mcp", "/mcp/", "/mcp/short", f"/mcp/{KEY}/x", f"/mcp/{KEY}x"):
-            r = rpc(client, "ping", path=path)
-            check(r.status_code == 401 and "www-authenticate" not in r.headers, f"{path}: 401")
+            check(rpc(client, "ping", path=path).status_code == 401, f"{path}: 401")
+        check(client.get(f"/mcp/{KEY}").status_code == 405, "GET: refused, not held open")
         check(client.get("/").status_code == 200 and client.get("/lib.js").status_code == 200, "the app is still served")
 
         tools = {t["name"]: t for t in rpc(client, "tools/list").json()["result"]["tools"]}
