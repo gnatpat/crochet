@@ -32,6 +32,10 @@ path = "/crochet/"
 # prefix; do not copy one app's setting to the other.
 strip_prefix = true
 
+# The ChatGPT connector URL holds the user's sync key, and nginx would log every
+# URL in full. The app logs its own requests with the key hidden (`npd logs`).
+access_log = false
+
 # No client_max_body_size: the old config did not set one either, so /api/sync
 # keeps nginx's 1m default. If a large collection ever starts failing to sync
 # with a 413, raise it here.

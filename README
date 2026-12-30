@@ -1,1 +1,11 @@
 A tiny vibe-coded app to help me count stitches while I learn to crochet.
+
+Adding patterns: type or paste one in the app's own syntax, convert one with an
+OpenRouter key ("Convert with AI"), or connect ChatGPT and give it a PDF.
+
+To connect ChatGPT, open Sync settings in the app, copy the link under "Connect
+ChatGPT", and add it in ChatGPT as a custom connector (MCP server) with no
+authentication. The link contains your sync key, so keep it private.
+
+Tests: node tests.js, and in server/, uv run --group dev test_server.py and
+uv run --group dev test_mcp.py.

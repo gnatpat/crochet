@@ -838,6 +838,17 @@
     };
   }
 
+  // Merge two lists of stored projects: per id the newest `updatedAt` wins, and
+  // a tie keeps `base`. The server does the same (merge() in server.py).
+  function mergeProjects(base, incoming) {
+    const byId = new Map(base.map(p => [p.id, p]));
+    for (const p of incoming) {
+      const existing = byId.get(p.id);
+      if (!existing || (p.updatedAt || 0) > (existing.updatedAt || 0)) byId.set(p.id, p);
+    }
+    return [...byId.values()];
+  }
+
   // Migrate cursors stored in older formats:
   //   - `rowIndex` field (pre-blocks model)  ->  `blockIndex`
   //   - missing `markerPending`              ->  false
@@ -892,6 +903,7 @@
     resolveColour,
     collectPalette,
     applyColourSwitch,
+    mergeProjects,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

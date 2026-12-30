@@ -7,6 +7,8 @@ dependencies = [
     "fastapi>=0.110,<1.0",
     "uvicorn[standard]>=0.27",
     "pydantic>=2.5",
+    "mcp==2.3.0",
+    "quickjs-ng>=0.18.0.2",
 ]
 
 [dependency-groups]

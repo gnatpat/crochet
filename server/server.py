@@ -15,6 +15,9 @@ Quick start (with uv):
 
 Run the tests:
     uv run --group dev test_server.py
+    uv run --group dev test_mcp.py
+
+Chat apps connect to /mcp/<sync key> to add patterns (see mcp_server.py).
 
 Optional env vars:
     CROCHET_DB=/path/to/crochet.db    SQLite file (default: ./crochet.db)
@@ -31,18 +34,22 @@ Nginx example (proxying both API and static through one location):
     }
 """
 import json
+import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+import mcp_server
 
 DB_PATH = os.environ.get("CROCHET_DB", "crochet.db")
 STATIC_DIR = os.environ.get("CROCHET_STATIC", str(Path(__file__).resolve().parent.parent))
@@ -100,27 +107,14 @@ class SyncResponse(BaseModel):
     projects: list[Project]
 
 
-app = FastAPI(title="Crochet sync")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["X-Sync-Key", "Content-Type"],
-)
-
-
 def validate_key(key: Optional[str]) -> str:
     if not key or not KEY_RE.match(key):
         raise HTTPException(status_code=400, detail="Invalid sync key")
     return key
 
 
-def load_projects(key: str) -> list[dict]:
-    with db() as conn:
-        row = conn.execute(
-            "SELECT data FROM users WHERE sync_key = ?", (key,)
-        ).fetchone()
+def _read(conn: sqlite3.Connection, key: str) -> list[dict]:
+    row = conn.execute("SELECT data FROM users WHERE sync_key = ?", (key,)).fetchone()
     if not row:
         return []
     try:
@@ -129,20 +123,65 @@ def load_projects(key: str) -> list[dict]:
         return []
 
 
-def save_projects(key: str, projects: list[dict]):
-    data = json.dumps({"projects": projects}, ensure_ascii=False)
-    if len(data.encode("utf-8")) > MAX_BLOB_BYTES:
-        raise HTTPException(status_code=413, detail="Sync payload too large")
-    now = int(time.time() * 1000)
+def load_projects(key: str) -> list[dict]:
     with db() as conn:
+        return _read(conn, key)
+
+
+def known_key(key: str) -> bool:
+    if not KEY_RE.match(key):
+        return False
+    with db() as conn:
+        return conn.execute("SELECT 1 FROM users WHERE sync_key = ?", (key,)).fetchone() is not None
+
+
+def update_projects(key: str, change: Callable[[list[dict]], list[dict]]) -> list[dict]:
+    """Replace a key's projects with change(projects), as one transaction: the
+    write lock is taken before reading, so nothing saved in between is lost."""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        projects = change(_read(conn, key))
+        data = json.dumps({"projects": projects}, ensure_ascii=False)
+        if len(data.encode("utf-8")) > MAX_BLOB_BYTES:
+            raise HTTPException(status_code=413, detail="Sync payload too large")
         conn.execute(
             """
             INSERT INTO users (sync_key, data, updated_at) VALUES (?, ?, ?)
             ON CONFLICT(sync_key) DO UPDATE SET
               data = excluded.data, updated_at = excluded.updated_at
             """,
-            (key, data, now),
+            (key, data, int(time.time() * 1000)),
         )
+    return projects
+
+
+def add_project(key: str, name: str, raw_text: str) -> dict:
+    """Add a new project at its first stitch. Adding the same one again (a chat
+    app retrying) returns the first. Raises ValueError if there is no room."""
+    now = int(time.time() * 1000)
+    project = {
+        "id": secrets.token_hex(8), "name": name, "rawText": raw_text,
+        # lib.js initialState()
+        "cursor": {"blockIndex": 0, "stepIndex": 0, "markerPending": False, "history": []},
+        "createdAt": now, "lastOpenedAt": now, "updatedAt": now, "deletedAt": None,
+    }
+
+    def add(projects: list[dict]) -> list[dict]:
+        nonlocal project
+        for p in projects:
+            if not p.get("deletedAt") and (p["name"], p["rawText"]) == (name, raw_text):
+                project = p
+                return projects
+        # One over the limit and every later sync from the phone would be rejected.
+        if len(projects) >= MAX_PROJECTS:
+            raise ValueError("The tracker is full.")
+        return projects + [project]
+
+    try:
+        update_projects(key, add)
+    except HTTPException as e:
+        raise ValueError("The tracker is full.") from e
+    return project
 
 
 def merge(server_projects: list[dict], client_projects: list[dict]) -> list[dict]:
@@ -155,12 +194,23 @@ def merge(server_projects: list[dict], client_projects: list[dict]) -> list[dict
     return list(by_id.values())
 
 
+app = FastAPI(title="Crochet sync")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["X-Sync-Key", "Content-Type"],
+)
+app.add_middleware(mcp_server.McpRoute, mcp=mcp_server.build(add_project), known_key=known_key)
+logging.getLogger("uvicorn.access").addFilter(mcp_server.HideSyncKey())
+
+
 @app.post("/api/sync", response_model=SyncResponse)
 def sync(payload: SyncRequest, x_sync_key: str = Header(default=None)):
     key = validate_key(x_sync_key)
-    merged = merge(load_projects(key), [p.model_dump() for p in payload.projects])
-    save_projects(key, merged)
-    return {"projects": merged}
+    incoming = [p.model_dump() for p in payload.projects]
+    return {"projects": update_projects(key, lambda projects: merge(projects, incoming))}
 
 
 @app.get("/api/health")

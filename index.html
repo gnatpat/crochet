@@ -411,7 +411,10 @@
       return out;
     }
 
-    function applyMerged(merged) {
+    function applyMerged(serverProjects) {
+      // Merge with what is stored now, not what was sent: a tap or a new project
+      // made while the request was in flight must survive the reply.
+      const merged = C.mergeProjects(serverProjects, gatherForSync());
       // Reset local projects to match server's view (but tombstones live separately)
       const oldIdx = loadProjects();
       for (const m of oldIdx) localStorage.removeItem(KEYS.project(m.id));
@@ -1352,6 +1355,25 @@
       }
       function renderSyncKey() { /* placeholder for live updates */ if (qrBox.style.display === 'flex') renderQR(); }
 
+      // The MCP link only works for a key the server has seen, so sync first.
+      const mcpBox = el('div', { class: 'muted', style: 'font-size:12px;word-break:break-all' });
+      const mcpBtn = el('button', { class: 'btn secondary', onclick: async () => {
+        const c = loadSyncCfg();
+        c.server = serverInput.value.trim();
+        c.key = keyInput.value.trim();
+        saveSyncCfg(c);
+        if (!syncEnabled(c)) { mcpBox.textContent = 'Set a server URL and a sync key first.'; return; }
+        const synced = await syncNow();
+        if (!synced.ok) { mcpBox.textContent = 'Could not sync, so the link would not work yet: ' + synced.error; return; }
+        const url = c.server.replace(/\/$/, '') + '/mcp/' + c.key;
+        mcpBox.textContent = url;
+        try {
+          await navigator.clipboard.writeText(url);
+          mcpBtn.textContent = '✓ Copied';
+          setTimeout(() => { mcpBtn.textContent = '🔗 Copy link'; }, 1200);
+        } catch (e) { /* the link is shown, to copy by hand */ }
+      } }, '🔗 Copy link');
+
       const syncNowBtn = el('button', { class: 'btn', onclick: async () => {
         const c = loadSyncCfg();
         c.server = serverInput.value.trim();
@@ -1378,6 +1400,12 @@
           keyInput,
           el('div', { class: 'row' }, copyBtn, genBtn, el('div', { style: 'flex:1' }), qrBtn),
           qrBox,
+          el('div', { class: 'muted' }, 'Connect ChatGPT'),
+          el('div', { class: 'muted', style: 'font-size:13px' },
+            'Give ChatGPT a pattern PDF and ask it to add it here. In ChatGPT, add a custom connector ' +
+            '(MCP server) with this link and no authentication. The link contains your sync key, so keep it private.'),
+          el('div', { class: 'row' }, mcpBtn),
+          mcpBox,
           el('div', { class: 'row' },
             syncNowBtn,
             el('div', { style: 'flex:1' }),
@@ -1466,6 +1494,11 @@
     if (syncEnabled(loadSyncCfg())) {
       syncNow();
     }
+    // ...and on coming back to it, to pick up patterns added by ChatGPT or
+    // rows done on another device
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') scheduleSync(0);
+    });
   })();
   </script>
 </body>

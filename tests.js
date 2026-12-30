@@ -855,6 +855,18 @@
   }
 
   // ---- Report ----
+  // ---- mergeProjects ----
+  {
+    const names = list => list.map(p => p.id + ':' + p.name).sort().join(' ');
+    const a = { id: 'a', name: 'server', updatedAt: 5 };
+    eq(names(C.mergeProjects([a], [{ id: 'a', name: 'local', updatedAt: 9 }])), 'a:local', 'merge: newer incoming wins');
+    eq(names(C.mergeProjects([a], [{ id: 'a', name: 'local', updatedAt: 1 }])), 'a:server', 'merge: older incoming loses');
+    eq(names(C.mergeProjects([a], [{ id: 'a', name: 'local', updatedAt: 5 }])), 'a:server', 'merge: a tie keeps the base');
+    eq(names(C.mergeProjects([a], [{ id: 'b', name: 'new', updatedAt: 1 }])), 'a:server b:new', 'merge: keeps projects only one side has');
+    const gone = C.mergeProjects([a], [{ id: 'a', name: 'local', updatedAt: 9, deletedAt: 9 }]);
+    eq(gone.length === 1 && gone[0].deletedAt, 9, 'merge: a newer deletion wins');
+  }
+
   const passed = results.filter(r => r.passed).length;
   const failed = results.length - passed;
 
