@@ -4,12 +4,10 @@ Pattern checking, atomic saves and the MCP endpoint. Uses a temp SQLite file.
 """
 import json
 import logging
-import os
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-os.environ["CROCHET_DB"] = os.path.join(tempfile.mkdtemp(), "crochet.db")
+from testing import join  # noqa: E402, before server
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -26,7 +24,11 @@ def check(cond, msg):
 
 GOOD = "[HEAD]\n1: 6 sc in MR (6)\n2: 6 inc (12)"
 MISCOUNTED = "1: 6 sc in MR (6)\n2: 6 inc (13)"
+# Links from before people signed in, which are simpler to use here than OAuth.
 KEY, OTHER = "mcp_key_" + "a" * 16, "mcp_key_" + "b" * 16
+SAM, ALEX = join(srv.accounts, "sam"), join(srv.accounts, "alex")
+with store.db() as conn:
+    conn.executemany("INSERT INTO old_keys VALUES (?, ?)", [(KEY, "1"), (OTHER, "2")])
 
 
 # --- patterns ---
@@ -54,10 +56,7 @@ def project(id, **kw):
     return {"id": id, "name": id, "rawText": "1: 6 sc", "cursor": {}, "updatedAt": 1, **kw}
 
 def t_saves():
-    key = "save_key_" + "c" * 16
-    check(not store.known_key(key), "known_key: false before the first sync")
-    store.update_projects(key, lambda ps: ps)
-    check(store.known_key(key), "known_key: true once synced")
+    key = "3"
     def one(i):
         if i % 2:
             store.add_project(key, f"add {i}", GOOD)
@@ -65,7 +64,7 @@ def t_saves():
             store.update_projects(key, lambda ps: store.merge(ps, [project(f"sync {i}")]))
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(one, range(40)))
-    check(len(store.load_projects(key)) == 40, "parallel adds and syncs on one key lose nothing")
+    check(len(store.load_projects(key)) == 40, "parallel adds and syncs for one person lose nothing")
     first = store.add_project(key, "Otto", GOOD)
     again = store.add_project(key, "Otto", GOOD)
     check(first["id"] == again["id"] and len(store.load_projects(key)) == 41, "adding the same thing twice is one project")
@@ -93,19 +92,24 @@ def call(client, tool, key=KEY, **args):
     r = rpc(client, "tools/call", {"name": tool, "arguments": args}, path=f"/mcp/{key}").json()["result"]
     return bool(r.get("isError")), r["content"][0]["text"]
 
-def synced(client, key):
-    return client.post("/api/sync", json={"projects": []}, headers={"X-Sync-Key": key}).json()["projects"]
+def synced(client, who):
+    return client.post("/api/sync", json={"projects": []}, headers=who).json()["projects"]
 
 def t_endpoint():
     with TestClient(srv.app) as client:
-        check(rpc(client, "ping").status_code == 401, "a key that never synced: 401")
-        synced(client, KEY), synced(client, OTHER)
-        check(rpc(client, "ping").status_code == 200, "a synced key: 200")
+        check(rpc(client, "ping").status_code == 200, "an old link: 200")
+        told = rpc(client, "ping", path="/mcp").headers["www-authenticate"]
+        check("http://localhost:8000/.well-known/oauth-protected-resource" in told, "no link: told how to sign in")
         check(rpc(client, "ping", path=f"/mcp/{KEY}/").status_code == 200, "trailing slash: 200")
         for path in ("/mcp", "/mcp/", "/mcp/short", f"/mcp/{KEY}/x", f"/mcp/{KEY}x"):
             check(rpc(client, "ping", path=path).status_code == 401, f"{path}: 401")
         check(client.get(f"/mcp/{KEY}").status_code == 405, "GET: refused, not held open")
-        check(client.get("/").status_code == 200 and client.get("/lib.js").status_code == 200, "the app is still served")
+        check(client.get("/", headers=SAM).status_code == 200 and client.get("/lib.js", headers=SAM).status_code == 200,
+              "signed in: the app is served")
+        out = client.get("/", headers={"accept": "text/html"})
+        check(out.status_code == 401 and 'name="password"' in out.text and client.get("/lib.js").status_code == 401,
+              "signed out: only the sign-in page")
+        check(client.get("/api/health").status_code == 200, "health: open to anyone")
 
         tools = {t["name"]: t for t in rpc(client, "tools/list").json()["result"]["tools"]}
         check({n: t["annotations"]["readOnlyHint"] for n, t in tools.items()} ==
@@ -125,25 +129,25 @@ def t_endpoint():
         check(not err and "DSL GRAMMAR" in text, "get_pattern_syntax returns the guide")
 
         err, text = call(client, "add_pattern", name="Bad", pattern="1: banana")
-        check(err and "banana" in text and synced(client, KEY) == [], "syntax error: explained, nothing saved")
+        check(err and "banana" in text and synced(client, SAM) == [], "syntax error: explained, nothing saved")
         err, _ = call(client, "add_pattern", name="Bad", pattern="1: banana", accept_count_mismatches=True)
-        check(err and synced(client, KEY) == [], "syntax error: can't be accepted away")
+        check(err and synced(client, SAM) == [], "syntax error: can't be accepted away")
         err, text = call(client, "add_pattern", name="Off", pattern=MISCOUNTED)
-        check(err and "13" in text and synced(client, KEY) == [], "mismatch: refused at first")
+        check(err and "13" in text and synced(client, SAM) == [], "mismatch: refused at first")
         err, text = call(client, "add_pattern", name="Off", pattern=MISCOUNTED, accept_count_mismatches=True)
-        check(not err and "13" in text and len(synced(client, KEY)) == 1, "mismatch: saved when accepted, with the warning")
+        check(not err and "13" in text and len(synced(client, SAM)) == 1, "mismatch: saved when accepted, with the warning")
         check(call(client, "add_pattern", name="  ", pattern=GOOD)[0], "blank name: refused")
 
         err, text = call(client, "add_pattern", name=" Otto ", pattern=GOOD)
-        saved = [p for p in synced(client, KEY) if p["name"] == "Otto"]
+        saved = [p for p in synced(client, SAM) if p["name"] == "Otto"]
         check(not err and json.loads(text)["rows"] == 2 and saved[0]["rawText"] == GOOD, "a good pattern reaches the phone's sync")
-        check(synced(client, OTHER) == [], "another key doesn't see it")
+        check(synced(client, ALEX) == [], "someone else doesn't see it")
 
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda i: call(client, "add_pattern", key=(KEY, OTHER)[i % 2],
                                          name=f"{'ab'[i % 2]}{i}", pattern=GOOD), range(20)))
-        check(sorted(p["name"] for p in synced(client, OTHER)) == sorted(f"b{i}" for i in range(1, 20, 2)),
-              "two connectors at once each write to their own key")
+        check(sorted(p["name"] for p in synced(client, ALEX)) == sorted(f"b{i}" for i in range(1, 20, 2)),
+              "two connectors at once each write to their own")
 
 t_endpoint()
 
@@ -155,9 +159,8 @@ def t_files():
         dest.write_bytes(b"%PDF-1.4 " + url.encode())
     real, remote_file.download = remote_file.download, fake
     file = lambda what: {"download_url": f"https://x/{what}", "file_id": "file_1", "file_name": f"{what}.pdf"}
-    key = "file_key_" + "f" * 16
+    key = OTHER
     with TestClient(srv.app) as client:
-        synced(client, key)
         err, text = call(client, "add_pattern", key=key, name="Crow", pattern=GOOD, file=file("crow"))
         crow = json.loads(text)
         check(not err and crow["attached"] == "crow.pdf", "add_pattern: attaches the file")
@@ -168,11 +171,12 @@ def t_files():
         check(not err and "fox.pdf" in text, "attach_file: to a pattern already there")
         call(client, "attach_file", key=key, pattern_id=fox["pattern_id"], file=file("fox"))
         listed = json.loads(call(client, "list_patterns", key=key)[1])["patterns"]
+        listed = [p for p in listed if p["name"] in ("Crow", "Fox")]
         check(sorted((p["name"], p["files"]) for p in listed) == [("Crow", ["crow.pdf"]), ("Fox", ["fox.pdf"])],
               "list_patterns: names and files, a retry adds nothing")
         check("rawText" not in str(listed), "list_patterns: names only")
         check(call(client, "attach_file", key=key, pattern_id="nope", file=file("x"))[0], "unknown pattern: refused")
-        check(call(client, "attach_file", key=KEY, pattern_id=fox["pattern_id"], file=file("x"))[0], "another key's pattern: refused")
+        check(call(client, "attach_file", key=KEY, pattern_id=fox["pattern_id"], file=file("x"))[0], "someone else's pattern: refused")
         check(call(client, "attach_file", key=key, pattern_id=fox["pattern_id"], file="file_123")[0], "only a file id: refused")
     remote_file.download = real
     for url in ("http://example.com/a.pdf", "https://localhost/a", "https://127.0.0.1/a", "https://169.254.169.254/a",

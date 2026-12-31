@@ -3,7 +3,7 @@
 // arrives with every sync); this only remembers the last answer.
 window.createAttachments = function (deps) {
   'use strict';
-  const { el, clear, makeScrim, loadSyncCfg, syncEnabled, syncNow, navigate } = deps;
+  const { el, clear, makeScrim, syncNow } = deps;
   const PDFJS = 'vendor/pdfjs-6.5.438/';
   const LIST_KEY = 'wooble:files';        // { projectId: [{ id, name, type, size }] }
   const PLACE_KEY = 'wooble:filePlaces';  // { fileId: where it was last looked at }
@@ -36,8 +36,7 @@ window.createAttachments = function (deps) {
   }
 
   // ---- Server and offline copies ----
-  function api(path) { return loadSyncCfg().server.replace(/\/$/, '') + '/api/' + path; }
-  function fileUrl(file) { return api('files/' + file.id + '/' + encodeURIComponent(file.name)); }
+  function fileUrl(file) { return 'api/files/' + file.id + '/' + encodeURIComponent(file.name); }
   function cacheKey(id) { return new URL('offline-file/' + id, document.baseURI).href; }
   function openCache() {
     return 'caches' in window ? caches.open(CACHE).catch(() => null) : Promise.resolve(null);
@@ -53,6 +52,7 @@ window.createAttachments = function (deps) {
     for (const req of await cache.keys()) if (!wanted.has(req.url)) cache.delete(req);
   }
   async function problem(res) {
+    if (res.status === 401) return new Error('you are signed out. Sign in from the list of patterns');
     const body = await res.json().catch(() => null);
     return new Error((body && typeof body.detail === 'string' && body.detail) || 'the server said ' + res.status);
   }
@@ -77,10 +77,10 @@ window.createAttachments = function (deps) {
     if (file.size > MAX_BYTES) throw new Error('it is over 30 MB');
     // A pattern made just now may not have reached the server yet.
     const synced = await syncNow();
-    if (!synced.ok) throw new Error(synced.error || 'sync is off');
-    const res = await fetch(api('projects/' + encodeURIComponent(projectId) + '/files?name=' + encodeURIComponent(file.name)), {
+    if (!synced.ok) throw new Error(synced.error);
+    const res = await fetch('api/projects/' + encodeURIComponent(projectId) + '/files?name=' + encodeURIComponent(file.name), {
       method: 'POST',
-      headers: { 'X-Sync-Key': loadSyncCfg().key, 'Content-Type': 'application/octet-stream' },
+      headers: { 'Content-Type': 'application/octet-stream' },
       body: file,
     });
     if (!res.ok) throw await problem(res);
@@ -89,9 +89,7 @@ window.createAttachments = function (deps) {
     setList(projectId, reply.attachments);
   }
   async function remove(projectId, file) {
-    const res = await fetch(api('files/' + file.id), {
-      method: 'DELETE', headers: { 'X-Sync-Key': loadSyncCfg().key },
-    });
+    const res = await fetch('api/files/' + file.id, { method: 'DELETE' });
     if (!res.ok && res.status !== 404) throw await problem(res);
     setList(projectId, list(projectId).filter(f => f.id !== file.id));
     const cache = await openCache();
@@ -142,12 +140,10 @@ window.createAttachments = function (deps) {
       }
     }
     paint();
-    const on = syncEnabled(loadSyncCfg());
     scrim.appendChild(el('div', { class: 'drawer' },
       el('h3', null, '📎 Attachments'),
       items,
-      on ? addBtn : el('div', { class: 'muted' }, 'Attachments are kept on the sync server, so they need sync turned on.'),
-      on ? null : el('button', { class: 'btn', onclick: () => { close(); navigate('#/sync'); } }, 'Sync settings'),
+      addBtn,
       input, status,
       el('button', { class: 'btn secondary', onclick: close }, 'Close')));
     document.body.appendChild(scrim);

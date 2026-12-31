@@ -1,5 +1,5 @@
 """
-The MCP server ChatGPT (or another chat app) connects to, at /mcp/<sync key>.
+The MCP server ChatGPT (or another chat app) connects to, at /mcp.
 It can add patterns, name the ones there are and attach files to them. It can't
 change or delete anything, so it can't damage a project in progress.
 """
@@ -29,19 +29,19 @@ FILE_SCHEMA = {
 FILE_META = {"openai/fileParams": ["file"]}
 
 
-def attach(key: str, project_id: str, file: Any) -> dict:
+def attach(who: str, project_id: str, file: Any) -> dict:
     """Fetch a file ChatGPT passed and attach it; StoreError if it can't be."""
     if not isinstance(file, dict) or not isinstance(file.get("download_url"), str):
         raise store.StoreError("The file itself didn't arrive, only a mention of it.", 400)
     path = store.new_temp_file()
     try:
         remote_file.download(file["download_url"], path)
-        return store.add_attachment(key, project_id, str(file.get("file_name") or "Pattern"), path)
+        return store.add_attachment(who, project_id, str(file.get("file_name") or "Pattern"), path)
     finally:
         path.unlink(missing_ok=True)
 
 
-def sync_key(ctx: Context) -> str:
+def user(ctx: Context) -> str:
     return person(ctx.request_context.request)
 
 
@@ -93,15 +93,15 @@ def build() -> MCPServer:
                 "Not saved. These rows' stitch counts don't add up. Check each against the source: "
                 "fix it if the conversion is wrong, or if the source itself is inconsistent, call "
                 "again with accept_count_mismatches=true.\n" + "\n".join(checked.warnings))
-        key = sync_key(ctx)
+        who = user(ctx)
         try:
-            project = store.add_project(key, name, pattern)
+            project = store.add_project(who, name, pattern)
         except store.StoreError as e:
             raise ToolError(f"Not saved. {e}") from e
         out = {"saved": name, "pattern_id": project["id"], "rows": checked.rows, "warnings": checked.warnings}
         if file is not None:
             try:
-                out["attached"] = attach(key, project["id"], file)["name"]
+                out["attached"] = attach(who, project["id"], file)["name"]
             except store.StoreError as e:
                 out["file_problem"] = (f"The pattern is saved, but its file isn't attached. {e} "
                                        "Try attach_file once, then tell the user if it still fails.")
@@ -113,9 +113,9 @@ def build() -> MCPServer:
         """The names and ids of the patterns in the user's tracker, most recently used
         first, with the files attached to each. Use it to find the pattern_id for
         attach_file."""
-        key = sync_key(ctx)
-        files = store.attachments(key)
-        projects = [p for p in store.load_projects(key) if not p.get("deletedAt")]
+        who = user(ctx)
+        files = store.attachments(who)
+        projects = [p for p in store.load_projects(who) if not p.get("deletedAt")]
         projects.sort(key=lambda p: p.get("lastOpenedAt") or 0, reverse=True)
         return {"patterns": [{"pattern_id": p["id"], "name": p["name"],
                               "files": [f["name"] for f in files.get(p["id"], [])]} for p in projects]}
@@ -132,24 +132,24 @@ def build() -> MCPServer:
         their tracker, so they can look things up in it while they work. One file per
         call. If it isn't clear which pattern they mean, ask."""
         try:
-            return {"attached": attach(sync_key(ctx), pattern_id, file)["name"]}
+            return {"attached": attach(user(ctx), pattern_id, file)["name"]}
         except store.StoreError as e:
             raise ToolError(f"Not attached. {e}") from e
 
     return mcp
 
 
-class SyncKeys:
-    """Tells natpat-kit's McpRoute whose key a connector sent. The key is all
-    there is to a user, so it is also who they are."""
+class OldLinks:
+    """The first person's connector link from before people signed in,
+    /mcp/<sync key>. This and the old_keys table can go once they have reconnected."""
 
-    def who(self, key: str) -> str | None:
-        return key if store.known_key(key) else None
+    def who(self, token: str) -> str | None:
+        return store.old_key_owner(token)
 
 
 class HideSecrets(logging.Filter):
-    """uvicorn's access log writes every URL to the journal; mask sync keys and
-    file ids, either of which opens something. McpRoute masks connector links."""
+    """uvicorn's access log writes every URL to the journal; mask file
+    ids, and the sync keys in links shared before accounts. natpat-kit masks its own."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args

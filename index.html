@@ -386,21 +386,33 @@
       return out;
     }
 
-    // ---- Sync config + tombstones ----
-    function loadSyncCfg() { return readJSON(KEYS.sync, {}); }
-    function saveSyncCfg(c) { writeJSON(KEYS.sync, c); }
     function loadTombstones() { return readJSON(KEYS.tombstones, []); }
     function saveTombstones(t) { writeJSON(KEYS.tombstones, t); }
 
-    // Sync is "configured" once we have both a key and a server to talk to.
-    // (Auto-sync-on-change is a separate opt-out: cfg.autoSync === false.)
-    function syncEnabled(cfg) { return !!(cfg && cfg.key && cfg.server); }
+    // ---- Whose patterns these are ----
+    // { person, lastSyncAt }, from the last sync. Before the first there is no
+    // person, and what is here goes to whoever signs in.
+    function loadSync() { return readJSON(KEYS.sync, {}); }
 
-    function genSyncKey() {
-      // 32 hex chars, ~128 bits entropy. crypto.randomUUID is fine but contains hyphens.
-      const buf = new Uint8Array(16);
-      crypto.getRandomValues(buf);
-      return [...buf].map(b => b.toString(16).padStart(2, '0')).join('');
+    // Someone else has signed in on this device, or is about to. What was here is
+    // kept for its owner, as some of it may not have synced yet.
+    const ASIDE = 'wooble:aside:';
+    function setAside() {
+      const { person } = loadSync();
+      if (!person) return;
+      const kept = {};
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('wooble:') && !k.startsWith(ASIDE)) kept[k] = localStorage.getItem(k);
+      }
+      // Removed first: there may not be room for it all twice.
+      for (const k in kept) localStorage.removeItem(k);
+      try { writeJSON(ASIDE + person, kept); }
+      catch (e) { for (const k in kept) localStorage.setItem(k, kept[k]); throw e; }
+    }
+    function takeBack(person) {
+      const kept = readJSON(ASIDE + person, {});
+      localStorage.removeItem(ASIDE + person);
+      for (const k in kept) localStorage.setItem(k, kept[k]);
     }
 
     // ---- Sync engine ----
@@ -461,32 +473,47 @@
       saveTombstones(tombstones);
     }
 
+    const onList = () => ['#/', '#', ''].includes(route());
+
     async function syncNow() {
-      const cfg = loadSyncCfg();
-      if (!syncEnabled(cfg)) { setSyncStatus('off'); return { skipped: true }; }
+      const { person } = loadSync();
       setSyncStatus('syncing');
       const filesVersion = attachments.version();
       try {
-        const url = cfg.server.replace(/\/$/, '') + '/api/sync';
-        const res = await fetch(url, {
+        const res = await fetch('api/sync', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Sync-Key': cfg.key },
-          body: JSON.stringify({ projects: gatherForSync() }),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ person, projects: gatherForSync() }),
         });
+        if (res.status === 401) {
+          setSyncStatus('signed-out');
+          return { ok: false, error: 'you are signed out. Sign in from the list of patterns' };
+        }
+        if (res.status === 409 && person) {
+          // Unless another sync that was waiting has already done it.
+          if (loadSync().person === person) { setAside(); render(); }
+          return syncNow();
+        }
         if (!res.ok) {
           const t = await res.text().catch(() => '');
           throw new Error('HTTP ' + res.status + (t ? ': ' + t.slice(0, 200) : ''));
         }
         const data = await res.json();
-        applyMerged(data.projects || []);
+        const now = loadSync().person;
+        if (now && now !== data.person) return { ok: false, error: 'someone else has signed in' };
+        let fromServer = data.projects || [];
+        if (!now) {
+          fromServer = C.mergeProjects(fromServer, gatherForSync());
+          takeBack(data.person);
+        }
+        applyMerged(fromServer);
         attachments.receive(data.attachments, filesVersion);
-        cfg.lastSyncAt = Date.now(); cfg.lastError = null; saveSyncCfg(cfg);
+        writeJSON(KEYS.sync, { person: data.person, lastSyncAt: Date.now() });
         setSyncStatus('synced');
-        // Re-render list view if we're on it
-        if (route() === '#/' || route() === '#' || route() === '') render();
+        if (!now) scheduleSync(0);  // what was put back may be news to the server
+        if (onList()) render();
         return { ok: true };
       } catch (e) {
-        cfg.lastError = String(e.message || e); saveSyncCfg(cfg);
         setSyncStatus('error', e.message);
         return { ok: false, error: e.message };
       }
@@ -494,8 +521,6 @@
 
     let syncTimer = null;
     function scheduleSync(delayMs) {
-      const cfg = loadSyncCfg();
-      if (!syncEnabled(cfg) || cfg.autoSync === false) return;
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => { syncNow(); }, delayMs == null ? 2500 : delayMs);
     }
@@ -526,7 +551,7 @@
       return d;
     }
 
-    const attachments = createAttachments({ el, clear, makeScrim, loadSyncCfg, syncEnabled, syncNow, navigate });
+    const attachments = createAttachments({ el, clear, makeScrim, syncNow });
 
     // ---- Routing ----
     function route() { return location.hash || '#/'; }
@@ -536,15 +561,14 @@
     // ---- View: project list ----
     function renderList() {
       const projects = loadProjects().slice().sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0));
-      const cfg = loadSyncCfg();
       const optionsBtn = el('button', {
         class: 'icon-btn', title: 'Options',
         onclick: () => navigate('#/settings'),
       }, '⚙');
       const syncBtn = el('button', {
-        class: 'icon-btn', title: 'Sync settings',
+        class: 'icon-btn', title: 'Sync and account',
         onclick: () => navigate('#/sync'),
-      }, syncEnabled(cfg) ? '☁︎' : '☁');
+      }, '☁︎');
       const header = el('header', null,
         el('h1', null, 'Crochet tracker'),
         optionsBtn,
@@ -594,7 +618,13 @@
           ));
         }
       }
-      clear(app); app.append(header, body);
+      const signIn = el('div', { class: 'card', style: 'margin-bottom:12px' },
+        el('div', null, "You're signed out. You can carry on, and your patterns will sync once you sign in."),
+        el('a', { class: 'btn', href: 'login', style: 'display:inline-block;margin-top:10px;text-decoration:none' }, 'Sign in'));
+      const paintSignIn = () => { signIn.classList.toggle('hidden', syncStatus.state !== 'signed-out'); };
+      paintSignIn();
+      cleanupFns.push(onSyncStatus(paintSignIn));
+      clear(app); app.append(header, signIn, body);
     }
 
     // ---- View: new project ----
@@ -1262,190 +1292,40 @@
       setTimeout(() => raw.focus(), 0);
     }
 
-    // ---- View: sync settings ----
+    // ---- View: sync and account ----
     function renderSync() {
-      const cfg = loadSyncCfg();
       const header = el('header', null,
         el('button', { class: 'icon-btn', onclick: () => navigate('#/') }, '←'),
-        el('h1', null, 'Sync settings')
+        el('h1', null, 'Sync and account')
       );
 
-      const status = el('div', { class: 'card muted' });
+      const status = el('div', { class: 'card muted', role: 'status' });
       function paintStatus() {
-        clear(status);
-        if (!syncEnabled(cfg)) {
-          status.appendChild(el('div', null, 'Local only. Set a server URL and a sync key, then "Sync now" to start.'));
-          return;
-        }
-        const ago = cfg.lastSyncAt ? Math.max(0, Math.round((Date.now() - cfg.lastSyncAt) / 1000)) : null;
+        const { lastSyncAt } = loadSync();
+        const ago = lastSyncAt ? Math.max(0, Math.round((Date.now() - lastSyncAt) / 1000)) : null;
         const agoStr = ago == null ? 'never' : (ago < 60 ? ago + 's ago' : Math.round(ago / 60) + ' min ago');
-        const s = syncStatus.state;
-        const labels = {
-          idle: 'Ready. Last synced: ' + agoStr,
+        status.textContent = {
           syncing: 'Syncing…',
           synced: 'Synced ' + agoStr,
-          error: 'Error: ' + (syncStatus.error || cfg.lastError || 'unknown'),
-          off: 'Off',
-        };
-        status.appendChild(el('div', null, labels[s] || ('Last synced: ' + agoStr)));
+          'signed-out': "You're signed out, so nothing is syncing. Last synced: " + agoStr,
+          error: "Couldn't sync: " + syncStatus.error + '. Last synced: ' + agoStr,
+        }[syncStatus.state] || 'Last synced: ' + agoStr;
       }
       paintStatus();
-      const off = onSyncStatus(paintStatus);
-      cleanupFns.push(off);
+      cleanupFns.push(onSyncStatus(paintStatus));
 
-      // Server input
-      const serverInput = el('input', { type: 'text', placeholder: 'https://natpat.net' });
-      serverInput.value = cfg.server || '';
-      serverInput.addEventListener('change', () => {
-        const c = loadSyncCfg();
-        c.server = serverInput.value.trim();
-        saveSyncCfg(c);
-        paintStatus();
-        renderSyncKey();
-      });
-
-      // Sync key block (with copy + regenerate)
-      const keyInput = el('input', { type: 'text', placeholder: 'Generate or paste a sync key' });
-      keyInput.value = cfg.key || '';
-      keyInput.addEventListener('change', () => {
-        const c = loadSyncCfg();
-        c.key = keyInput.value.trim();
-        saveSyncCfg(c);
-        paintStatus();
-        renderSyncKey();
-      });
-      const copyBtn = el('button', { class: 'btn secondary', onclick: () => {
-        if (!keyInput.value) return;
-        navigator.clipboard.writeText(keyInput.value).then(() => {
-          copyBtn.textContent = '✓ Copied';
-          setTimeout(() => { copyBtn.textContent = '📋 Copy'; }, 1200);
-        });
-      } }, '📋 Copy');
-      const genBtn = el('button', { class: 'btn secondary', onclick: () => {
-        if (cfg.key && !confirm('Replace your existing key? You will lose access to data synced under the old key (other devices keep their copy).')) return;
-        const c = loadSyncCfg();
-        c.key = genSyncKey();
-        saveSyncCfg(c);
-        keyInput.value = c.key;
-        renderSyncKey();
-      } }, '🎲 Generate new');
-
-      const qrBox = el('div', { class: 'card', style: 'display:none;align-items:center;justify-content:center;padding:8px' });
-      const qrBtn = el('button', { class: 'btn secondary', onclick: () => toggleQR() }, '📷 Show QR');
-      function buildShareURL() {
-        const c = loadSyncCfg();
-        if (!syncEnabled(c)) return null;
-        const base = location.origin === 'null' ? '' : location.origin + location.pathname;
-        const url = (base || c.server.replace(/\/$/, '') + '/') + '?syncKey=' + encodeURIComponent(c.key) +
-                    '&server=' + encodeURIComponent(c.server);
-        return url;
-      }
-      function renderQR() {
-        clear(qrBox);
-        const url = buildShareURL();
-        if (!url) {
-          qrBox.appendChild(el('div', { class: 'muted', style: 'padding:16px' },
-            'Set both server and key before generating a QR code.'));
-          return;
-        }
-        if (typeof window.qrcode !== 'function') {
-          qrBox.appendChild(el('div', { class: 'muted', style: 'padding:16px' }, 'Loading QR library…'));
-          const s = document.createElement('script');
-          s.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js';
-          s.onload = () => renderQR();
-          s.onerror = () => {
-            clear(qrBox);
-            qrBox.appendChild(el('div', { class: 'muted', style: 'padding:16px' },
-              "QR library couldn't load. URL below — paste it into the other device's browser:",
-              el('div', { style: 'font-family:ui-monospace;font-size:12px;word-break:break-all;margin-top:8px' }, url)));
-          };
-          document.head.appendChild(s);
-          return;
-        }
-        const qr = window.qrcode(0, 'M');
-        qr.addData(url);
-        qr.make();
-        const container = el('div');
-        container.innerHTML = qr.createSvgTag(5, 8);
-        const svg = container.firstChild;
-        if (svg && svg.tagName && svg.tagName.toLowerCase() === 'svg') {
-          svg.style.maxWidth = '100%';
-          svg.style.background = '#fff';
-        }
-        qrBox.appendChild(container);
-        qrBox.appendChild(el('div', { class: 'muted', style: 'font-size:11px;word-break:break-all;margin-top:8px' }, url));
-      }
-      function toggleQR() {
-        if (qrBox.style.display === 'none' || !qrBox.style.display) {
-          qrBox.style.display = 'flex';
-          qrBox.style.flexDirection = 'column';
-          qrBtn.textContent = '✕ Hide QR';
-          renderQR();
-        } else {
-          qrBox.style.display = 'none';
-          qrBtn.textContent = '📷 Show QR';
-        }
-      }
-      function renderSyncKey() { /* placeholder for live updates */ if (qrBox.style.display === 'flex') renderQR(); }
-
-      // The MCP link only works for a key the server has seen, so sync first.
-      const mcpBox = el('div', { class: 'muted', style: 'font-size:12px;word-break:break-all' });
-      const mcpBtn = el('button', { class: 'btn secondary', onclick: async () => {
-        const c = loadSyncCfg();
-        c.server = serverInput.value.trim();
-        c.key = keyInput.value.trim();
-        saveSyncCfg(c);
-        if (!syncEnabled(c)) { mcpBox.textContent = 'Set a server URL and a sync key first.'; return; }
-        const synced = await syncNow();
-        if (!synced.ok) { mcpBox.textContent = 'Could not sync, so the link would not work yet: ' + synced.error; return; }
-        const url = c.server.replace(/\/$/, '') + '/mcp/' + c.key;
-        mcpBox.textContent = url;
-        try {
-          await navigator.clipboard.writeText(url);
-          mcpBtn.textContent = '✓ Copied';
-          setTimeout(() => { mcpBtn.textContent = '🔗 Copy link'; }, 1200);
-        } catch (e) { /* the link is shown, to copy by hand */ }
-      } }, '🔗 Copy link');
-
-      const syncNowBtn = el('button', { class: 'btn', onclick: async () => {
-        const c = loadSyncCfg();
-        c.server = serverInput.value.trim();
-        c.key = keyInput.value.trim();
-        saveSyncCfg(c);
-        await syncNow();
-      } }, '↻ Sync now');
-      const disableBtn = el('button', { class: 'btn secondary', onclick: () => {
-        if (!confirm('Disable sync? Your local data stays; the server keeps its copy under the existing key.')) return;
-        const c = loadSyncCfg();
-        delete c.server; delete c.key; saveSyncCfg(c);
-        setSyncStatus('off');
-        navigate('#/');
-      } }, 'Disable sync');
-
+      const link = (href, text) => el('a', { class: 'btn secondary', href, style: 'text-decoration:none' }, text);
       clear(app);
-      app.append(
-        header,
-        status,
-        el('div', { class: 'stack' },
-          el('div', { class: 'muted' }, 'Server URL'),
-          serverInput,
-          el('div', { class: 'muted' }, 'Sync key (anyone with this key can read/write your projects)'),
-          keyInput,
-          el('div', { class: 'row' }, copyBtn, genBtn, el('div', { style: 'flex:1' }), qrBtn),
-          qrBox,
-          el('div', { class: 'muted' }, 'Connect ChatGPT'),
-          el('div', { class: 'muted', style: 'font-size:13px' },
-            'Give ChatGPT a pattern PDF and ask it to add it here. In ChatGPT, add a custom connector ' +
-            '(MCP server) with this link and no authentication. The link contains your sync key, so keep it private.'),
-          el('div', { class: 'row' }, mcpBtn),
-          mcpBox,
-          el('div', { class: 'row' },
-            syncNowBtn,
-            el('div', { style: 'flex:1' }),
-            cfg.key || cfg.server ? disableBtn : null,
-          ),
-        ),
-      );
+      app.append(header, status, el('div', { class: 'stack', style: 'margin-top:12px' },
+        el('div', { class: 'muted', style: 'font-size:13px' },
+          'Your patterns sync by themselves to every device you sign in on.'),
+        el('div', { class: 'row' },
+          el('button', { class: 'btn', onclick: () => syncNow() }, '↻ Sync now'),
+          link('account', 'Your account')),
+        el('div', { class: 'muted', style: 'font-size:13px' },
+          'Your account is where you change your password, sign out, and find the address to connect ' +
+          'ChatGPT. Once it is connected, give ChatGPT a pattern PDF and ask it to add it here.'),
+      ));
     }
 
     // ---- View: options ----
@@ -1485,29 +1365,6 @@
       ));
     }
 
-    // ---- URL key import (one-shot, on first load) ----
-    function maybeImportFromURL() {
-      const u = new URL(location.href);
-      const key = u.searchParams.get('syncKey');
-      const server = u.searchParams.get('server');
-      if (!key && !server) return;
-      const cfg = loadSyncCfg();
-      const willReplace = (cfg.key && cfg.key !== key) || (cfg.server && cfg.server !== server);
-      const msg = willReplace
-        ? 'Import sync settings from this link? It will replace your current sync key/server.'
-        : 'Set up sync with the values from this link?';
-      if (confirm(msg)) {
-        if (key) cfg.key = key;
-        if (server) cfg.server = server;
-        saveSyncCfg(cfg);
-      }
-      // Strip the params from the URL so a refresh doesn't re-prompt
-      u.searchParams.delete('syncKey');
-      u.searchParams.delete('server');
-      const cleaned = u.pathname + (u.search || '') + (u.hash || '');
-      history.replaceState({}, '', cleaned);
-    }
-
     // ---- Dispatcher ----
     let cleanupFns = [];
     function render() {
@@ -1524,13 +1381,14 @@
     if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       navigator.serviceWorker.register('sw.js').catch(() => {});  // only costs offline use
     }
-    maybeImportFromURL();
-    render();
-    // Sync on open if configured
-    if (syncEnabled(loadSyncCfg())) {
+    async function start() {
+      // Left by sw.js when whoever was here signed out.
+      if ('caches' in window && await caches.delete('crochet-signed-out').catch(() => false)) setAside();
+      render();
       syncNow();
     }
-    // ...and on coming back to it, to pick up patterns added by ChatGPT or
+    start();
+    // It syncs on opening, and on coming back to it, to pick up patterns added by ChatGPT or
     // rows done on another device
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') scheduleSync(0);

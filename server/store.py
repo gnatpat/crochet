@@ -1,5 +1,5 @@
 """
-Everything kept on disk: each sync key's patterns (one JSON blob per key, merged
+Everything kept on disk: each person's patterns (one JSON blob each, merged
 last-write-wins per pattern) and the files attached to them.
 
 Attachments have their own table rather than living in the blob: a phone that
@@ -23,11 +23,10 @@ MAX_PROJECTS = 1000
 MAX_BLOB_BYTES = 10 * 1024 * 1024
 MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_FILES_PER_PROJECT = 20
-MAX_KEY_BYTES = 1024 ** 3
-# Anyone can make up a sync key, so this is what keeps the disk from filling.
+MAX_PERSON_BYTES = 1024 ** 3
+# Of files, for everyone together.
 MAX_TOTAL_BYTES = 5 * 1024 ** 3
 
-KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
 FILE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -53,10 +52,14 @@ def db():
 def init():
     FILES_DIR.mkdir(parents=True, exist_ok=True)
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS old_keys (key TEXT PRIMARY KEY, person TEXT NOT NULL)")
+        if "sync_key" in {c["name"] for c in conn.execute("PRAGMA table_info(users)")}:
+            _give_keys_to_people(conn)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
-              sync_key   TEXT PRIMARY KEY,
+              person     TEXT PRIMARY KEY,
               data       TEXT NOT NULL,
               updated_at INTEGER NOT NULL
             )
@@ -66,23 +69,37 @@ def init():
             """
             CREATE TABLE IF NOT EXISTS attachments (
               id         TEXT PRIMARY KEY,
-              sync_key   TEXT NOT NULL,
+              person     TEXT NOT NULL,
               project_id TEXT NOT NULL,
               name       TEXT NOT NULL,
               type       TEXT NOT NULL,
               size       INTEGER NOT NULL,
               sha256     TEXT NOT NULL,
               created_at INTEGER NOT NULL,
-              UNIQUE (sync_key, project_id, sha256)
+              UNIQUE (person, project_id, sha256)
             )
             """
         )
 
 
+def _give_keys_to_people(conn: sqlite3.Connection) -> None:
+    """Once, for a file from before accounts, when a random sync key was all there
+    was to a user. The one used last becomes the first person's. Any others keep
+    their key, so they are nobody's but still there."""
+    tables = [t for t in ("users", "attachments") if conn.execute(f"PRAGMA table_info({t})").fetchone()]
+    for table in tables:
+        conn.execute(f"ALTER TABLE {table} RENAME COLUMN sync_key TO person")
+    last = conn.execute("SELECT person FROM users ORDER BY updated_at DESC LIMIT 1").fetchone()
+    if last:
+        conn.execute("INSERT INTO old_keys VALUES (?, '1')", (last["person"],))
+        for table in tables:
+            conn.execute(f"UPDATE {table} SET person = '1' WHERE person = ?", (last["person"],))
+
+
 # --- patterns ---
 
-def _read(conn: sqlite3.Connection, key: str) -> list[dict]:
-    row = conn.execute("SELECT data FROM users WHERE sync_key = ?", (key,)).fetchone()
+def _read(conn: sqlite3.Connection, person: str) -> list[dict]:
+    row = conn.execute("SELECT data FROM users WHERE person = ?", (person,)).fetchone()
     if not row:
         return []
     try:
@@ -91,39 +108,39 @@ def _read(conn: sqlite3.Connection, key: str) -> list[dict]:
         return []
 
 
-def load_projects(key: str) -> list[dict]:
+def load_projects(person: str) -> list[dict]:
     with db() as conn:
-        return _read(conn, key)
+        return _read(conn, person)
 
 
-def known_key(key: str) -> bool:
-    if not KEY_RE.match(key):
-        return False
+def old_key_owner(key: str) -> Optional[str]:
+    """Whose connector link this was, /mcp/<sync key>, before people signed in."""
     with db() as conn:
-        return conn.execute("SELECT 1 FROM users WHERE sync_key = ?", (key,)).fetchone() is not None
+        row = conn.execute("SELECT person FROM old_keys WHERE key = ?", (key,)).fetchone()
+    return row["person"] if row else None
 
 
-def update_projects(key: str, change: Callable[[list[dict]], list[dict]]) -> list[dict]:
-    """Replace a key's projects with change(projects), as one transaction: the
+def update_projects(person: str, change: Callable[[list[dict]], list[dict]]) -> list[dict]:
+    """Replace someone's projects with change(projects), as one transaction: the
     write lock is taken before reading, so nothing saved in between is lost.
     The files of deleted projects go with them."""
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        projects = change(_read(conn, key))
+        projects = change(_read(conn, person))
         data = json.dumps({"projects": projects}, ensure_ascii=False)
         if len(data.encode("utf-8")) > MAX_BLOB_BYTES:
             raise StoreError("Sync payload too large")
         conn.execute(
             """
-            INSERT INTO users (sync_key, data, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(sync_key) DO UPDATE SET
+            INSERT INTO users (person, data, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(person) DO UPDATE SET
               data = excluded.data, updated_at = excluded.updated_at
             """,
-            (key, data, int(time.time() * 1000)),
+            (person, data, int(time.time() * 1000)),
         )
         deleted = {p["id"] for p in projects if p.get("deletedAt")}
         orphans = [r["id"] for r in conn.execute(
-            "SELECT id, project_id FROM attachments WHERE sync_key = ?", (key,)) if r["project_id"] in deleted]
+            "SELECT id, project_id FROM attachments WHERE person = ?", (person,)) if r["project_id"] in deleted]
         conn.executemany("DELETE FROM attachments WHERE id = ?", [(id,) for id in orphans])
     for id in orphans:
         (FILES_DIR / id).unlink(missing_ok=True)
@@ -140,7 +157,7 @@ def merge(server_projects: list[dict], client_projects: list[dict]) -> list[dict
     return list(by_id.values())
 
 
-def add_project(key: str, name: str, raw_text: str) -> dict:
+def add_project(person: str, name: str, raw_text: str) -> dict:
     """Add a new project at its first stitch. Adding the same one again (a chat
     app retrying) returns the first. Raises StoreError if there is no room."""
     now = int(time.time() * 1000)
@@ -162,7 +179,7 @@ def add_project(key: str, name: str, raw_text: str) -> dict:
             raise StoreError("The tracker is full.")
         return projects + [project]
 
-    update_projects(key, add)
+    update_projects(person, add)
     return project
 
 
@@ -194,16 +211,16 @@ def _public(row: sqlite3.Row) -> dict:
     return {k: row[k] for k in ("id", "name", "type", "size")}
 
 
-def attachments(key: str) -> dict[str, list[dict]]:
-    """A key's files by project id, oldest first."""
+def attachments(person: str) -> dict[str, list[dict]]:
+    """Someone's files by project id, oldest first."""
     out: dict[str, list[dict]] = {}
     with db() as conn:
-        for r in conn.execute("SELECT * FROM attachments WHERE sync_key = ? ORDER BY created_at, rowid", (key,)):
+        for r in conn.execute("SELECT * FROM attachments WHERE person = ? ORDER BY created_at, rowid", (person,)):
             out.setdefault(r["project_id"], []).append(_public(r))
     return out
 
 
-def add_attachment(key: str, project_id: str, name: str, path: Path) -> dict:
+def add_attachment(person: str, project_id: str, name: str, path: Path) -> dict:
     """Attach the file at `path` (from new_temp_file), which is moved or removed.
     The same content twice on one project is one attachment."""
     try:
@@ -218,43 +235,41 @@ def add_attachment(key: str, project_id: str, name: str, path: Path) -> dict:
         name = re.sub(r"[\x00-\x1f\x7f/\\]", "", name).strip()[-200:] or "attachment"
         with db() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not any(p["id"] == project_id and not p.get("deletedAt") for p in _read(conn, key)):
+            if not any(p["id"] == project_id and not p.get("deletedAt") for p in _read(conn, person)):
                 raise StoreError("That pattern isn't on the server.", 404)
-            mine = conn.execute("SELECT * FROM attachments WHERE sync_key = ? AND project_id = ?",
-                                (key, project_id)).fetchall()
+            mine = conn.execute("SELECT * FROM attachments WHERE person = ? AND project_id = ?",
+                                (person, project_id)).fetchall()
             for r in mine:
                 if r["sha256"] == sha256:
                     return _public(r)
             if len(mine) >= MAX_FILES_PER_PROJECT:
                 raise StoreError(f"A pattern can have {MAX_FILES_PER_PROJECT} files.")
-            used = conn.execute("SELECT COALESCE(SUM(size), 0), COALESCE(SUM(size) FILTER (WHERE sync_key = ?), 0) "
-                                "FROM attachments", (key,)).fetchone()
-            if used[0] + size > MAX_TOTAL_BYTES or used[1] + size > MAX_KEY_BYTES:
+            used = conn.execute("SELECT COALESCE(SUM(size), 0), COALESCE(SUM(size) FILTER (WHERE person = ?), 0) "
+                                "FROM attachments", (person,)).fetchone()
+            if used[0] + size > MAX_TOTAL_BYTES or used[1] + size > MAX_PERSON_BYTES:
                 raise StoreError("There's no room left for files.")
             id = secrets.token_hex(16)
             conn.execute("INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                         (id, key, project_id, name, type, size, sha256, int(time.time() * 1000)))
+                         (id, person, project_id, name, type, size, sha256, int(time.time() * 1000)))
             path.replace(FILES_DIR / id)
         return {"id": id, "name": name, "type": type, "size": size}
     finally:
         path.unlink(missing_ok=True)
 
 
-def remove_attachment(key: str, id: str) -> bool:
+def remove_attachment(person: str, id: str) -> bool:
     with db() as conn:
-        removed = conn.execute("DELETE FROM attachments WHERE id = ? AND sync_key = ?", (id, key)).rowcount > 0
+        removed = conn.execute("DELETE FROM attachments WHERE id = ? AND person = ?", (id, person)).rowcount > 0
     if removed:
         (FILES_DIR / id).unlink(missing_ok=True)
     return removed
 
 
-def find_file(id: str) -> Optional[dict]:
-    """A file by id alone: the id is random and unguessable, so it is the
-    credential, and a link to a file never needs the sync key in it."""
+def find_file(person: str, id: str) -> Optional[dict]:
     if not FILE_ID_RE.match(id):
         return None
     with db() as conn:
-        row = conn.execute("SELECT * FROM attachments WHERE id = ?", (id,)).fetchone()
+        row = conn.execute("SELECT * FROM attachments WHERE id = ? AND person = ?", (id, person)).fetchone()
     return {**_public(row), "path": FILES_DIR / id} if row else None
 
 

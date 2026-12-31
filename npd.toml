@@ -5,6 +5,8 @@
 
 [app]
 name = "crochet"
+# Prints a link for the first account, if there are none.
+after_install = "setup"
 
 # No [build]: the frontend is plain static files (index.html, lib.js) at the
 # repo root, served by the FastAPI app itself from CROCHET_STATIC, which
@@ -45,8 +47,9 @@ path = "/crochet/"
 # prefix; do not copy one app's setting to the other.
 strip_prefix = true
 
-# The ChatGPT connector URL holds the user's sync key, and nginx would log every
-# URL in full. The app logs its own requests with the key hidden (`npd logs`).
+# An old ChatGPT connector URL holds a sync key, and a one-time link to join is a
+# URL too; nginx would log both in full. The app logs its own requests with them
+# hidden (`npd logs`).
 access_log = false
 
 # Attachments can be 30 MB (MAX_FILE_BYTES in server/store.py); nginx's default
@@ -56,17 +59,30 @@ client_max_body_size = "31m"
 [dev]
 # `npd dev --prefix` serves this under /crochet/ locally, reproducing nginx.
 # CROCHET_DB in [env] applies to `npd dev` too; this points it back at the
-# checkout's own (gitignored) server/crochet.db.
-start = "env CROCHET_DB=crochet.db uv run uvicorn server:app --reload --host 127.0.0.1 --port $PORT"
+# checkout's own (gitignored) server/crochet.db; accounts go in .npd-data/. DEV_MODE
+# opens it, as person 1, while there are no accounts.
+start = "env DEV_MODE=1 CROCHET_DB=crochet.db uv run uvicorn server:app --reload --host 127.0.0.1 --port $PORT"
 
 [env]
 # In npd's data folder for the app (~/app-data/crochet), outside the clone, so
 # re-cloning never touches the data.
 CROCHET_DB = "$NPD_DATA_DIR/crochet.db"
+# Who can use it: names, scrambled passwords and connected chat apps.
+ACCOUNTS_DB = "$NPD_DATA_DIR/accounts.db"
+# What the links to join, and the connector's address, start with.
+PUBLIC_URL = "$NPD_PUBLIC_URL"
 
 [backup]
 # Nightly, encrypted, to the server's restic storage. The whole data folder,
-# with the live database copied by SQLite itself: a plain copy could be torn
+# with each live database copied by SQLite itself: a plain copy could be torn
 # by a write.
 paths = ["$NPD_DATA_DIR"]
-sqlite = ["$NPD_DATA_DIR/crochet.db"]
+sqlite = ["$NPD_DATA_DIR/crochet.db", "$NPD_DATA_DIR/accounts.db"]
+
+[commands]
+# `npd run crochet invite sam` on the server, and so on. See natpat-kit's README.
+setup = "uv run python -m natpat_kit setup"
+invite = "uv run python -m natpat_kit invite"
+people = "uv run python -m natpat_kit people"
+reset = "uv run python -m natpat_kit reset"
+remove = "uv run python -m natpat_kit remove"

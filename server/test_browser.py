@@ -8,12 +8,11 @@ import glob
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
-from pathlib import Path
+from urllib.parse import urljoin
 
-os.environ["CROCHET_DB"] = os.path.join(tempfile.mkdtemp(), "crochet.db")
+from testing import PASSWORD, join  # noqa: E402, before server
 
 import uvicorn  # noqa: E402
 from playwright.sync_api import Error, sync_playwright  # noqa: E402
@@ -22,7 +21,6 @@ import server as srv  # noqa: E402
 import store  # noqa: E402
 
 SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
-KEY = "browser_key_" + "a" * 16
 PATTERN = "[HEAD]\n1: 6 sc in MR (6)\n2: 6 inc (12)\n3: 12 sc (12)"
 results = []
 def check(cond, msg):
@@ -54,7 +52,8 @@ async def under_prefix(scope, receive, send):
             await send({"type": "http.response.body", "body": b""})
             return
         path = scope["path"][len("/crochet"):]
-        scope = {**scope, "path": path, "raw_path": path.encode()}
+        scope = {**scope, "path": path, "raw_path": path.encode(),
+                 "headers": [*scope["headers"], (b"x-forwarded-prefix", b"/crochet/")]}
     await srv.app(scope, receive, send)
 
 
@@ -75,6 +74,45 @@ def launch(p):
         return p.chromium.launch(executable_path=found[-1])
 
 
+def sign_in(page, name):
+    page.fill("#name", name)
+    page.fill("#password", PASSWORD)
+    page.get_by_role("button", name="Sign in").click()
+    page.get_by_text("Crochet tracker").wait_for()
+
+
+def on_server(person):
+    return {p["name"]: p for p in store.load_projects(person) if not p.get("deletedAt")}
+
+
+def otto(updated, taps):
+    history = [{"blockIndex": 1, "stepIndex": 0, "markerPending": False}] * taps
+    return {"id": "otto", "name": "Otto", "rawText": PATTERN, "updatedAt": updated, "createdAt": 1, "lastOpenedAt": 1,
+            "cursor": {"blockIndex": 1, "stepIndex": 0, "markerPending": False, "history": history}}
+
+
+def move_over(page, base):
+    """A phone from before accounts, with a stitch that hadn't synced."""
+    store.update_projects("1", lambda _: [otto(5, 0)])
+    page.goto(base)
+    check(page.locator("#password").is_visible(), "signed out: the sign-in page")
+    page.evaluate("""([otto, server]) => {
+      localStorage['wooble:projects'] = JSON.stringify([{ id: 'otto', name: 'Otto', createdAt: 1, lastOpenedAt: 1 }]);
+      localStorage['wooble:project:otto'] = JSON.stringify(otto);
+      localStorage['wooble:sync'] = JSON.stringify({ key: 'k'.repeat(32), server });
+    }""", [otto(9, 1), base.rstrip("/")])
+    key = srv.accounts.invite().rpartition("/")[2]
+    page.goto(f"{base}join/{key}")
+    page.fill("#name", "sam")
+    page.fill("#password", PASSWORD)
+    page.fill("#again", PASSWORD)
+    page.get_by_role("button", name="Join").click()
+    page.wait_for_function("JSON.parse(localStorage['wooble:sync']).person === '1'")
+    check(page.locator(".proj-item").count() == 1 and len(on_server("1")["Otto"]["cursor"]["history"]) == 1,
+          "a phone from before accounts: joining uploads its last stitch")
+    check("kkkk" not in page.evaluate("localStorage['wooble:sync']"), "and forgets the sync key")
+
+
 def run(page, base, stop):
     seen, errors = [], []
     page.on("request", lambda r: seen.append(r.url))
@@ -85,16 +123,13 @@ def run(page, base, stop):
     label = page.locator(".viewer-page")
     clip = page.get_by_title("Attachments")
 
-    # A new pattern by hand, sync not set up yet
+    move_over(page, base)
+
+    # A new pattern by hand
     page.goto(base + "#/new")
     page.locator("input[type=text]").fill("Crow")
     page.locator("textarea").fill(PATTERN)
     page.get_by_text("Parse & start").click()
-    clip.click()
-    check(page.get_by_text("they need sync turned on").is_visible(), "no sync: says why files can't be added")
-    page.get_by_text("Close", exact=True).click()
-    page.evaluate("([key, server]) => localStorage['wooble:sync'] = JSON.stringify({key, server})", [KEY, base.rstrip("/")])
-    page.reload()
     for _ in range(2):
         page.locator(".big-button").click()
     tapped = history()
@@ -122,7 +157,7 @@ def run(page, base, stop):
         page.keyboard.press(key)
     check(history() == tapped, "keys in the viewer don't count stitches")
     href = page.get_by_title("Open outside the app").get_attribute("href")
-    check(page.request.get(href).body() == pdf and KEY not in href, "open natively: a plain link without the sync key")
+    check(page.request.get(urljoin(base, href)).body() == pdf, "open natively: a plain link")
 
     page.get_by_title("Find").click()
     page.locator(".viewer-find input").fill("bobble")
@@ -178,7 +213,7 @@ def run(page, base, stop):
     pid = page.evaluate("location.hash.slice(4)")
     tmp = store.new_temp_file()
     tmp.write_bytes(make_pdf(["never opened"]))
-    store.add_attachment(KEY, pid, "From ChatGPT.pdf", tmp)
+    store.add_attachment("1", pid, "From ChatGPT.pdf", tmp)
     page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
     page.wait_for_function("Object.values(JSON.parse(localStorage['wooble:files']))[0].length === 3")
     check(True, "a file added elsewhere arrives with the next sync")
@@ -208,7 +243,8 @@ def run(page, base, stop):
 
 def remove_files(page, base):
     page.on("dialog", lambda d: d.accept())
-    page.goto(f"{base}?syncKey={KEY}&server={base.rstrip('/')}")
+    page.goto(base)
+    sign_in(page, "sam")
     page.get_by_text("Crow").first.click()
     clip = page.get_by_title("Attachments")
     page.get_by_title("Menu").click()
@@ -216,8 +252,6 @@ def remove_files(page, base):
     page.get_by_title("Remove chart.png").click()
     page.wait_for_function("document.querySelectorAll('.file-item').length === 2")
     check(len(list(store.FILES_DIR.iterdir())) == 2, "second phone: sees the files, and removing one deletes it")
-    saved = page.evaluate("caches.open('crochet-app').then(c => c.keys()).then(ks => ks.map(k => k.url))")
-    check(not any(KEY in u for u in saved), "the sync key in a shared link isn't saved offline")
     page.get_by_text("Close", exact=True).click()
     page.goto(base + "#/")
     page.get_by_title("Delete").first.click()
@@ -226,6 +260,104 @@ def remove_files(page, base):
             break
         page.wait_for_timeout(100)
     check(not list(store.FILES_DIR.iterdir()), "deleting the pattern deletes its files")
+
+
+def two_people(page, base):
+    """Signing in and out of one phone."""
+    page.on("dialog", lambda d: d.accept())
+    shot = lambda name: SHOTS and page.screenshot(path=f"{SHOTS}/{name}.png")
+    taps = lambda: page.evaluate("JSON.parse(localStorage['wooble:project:otto']).cursor.history.length")
+    names = lambda: page.locator(".proj-name").all_inner_texts()
+    saved = lambda: page.evaluate("""async () => {
+      const urls = [];
+      for (const k of await caches.keys()) for (const r of await (await caches.open(k)).keys()) urls.push(r.url);
+      return urls; }""")
+    empty = page.get_by_text("No projects yet")
+    banner = page.get_by_text("You're signed out.")
+
+    def tap():
+        before = taps()
+        page.get_by_text("Otto").first.click()
+        page.locator(".big-button").click()
+        page.goto(base + "#/")
+        return taps() == before + 1
+
+    def sign_out():
+        page.goto(base + "account")
+        page.get_by_role("button", name="Sign out").click()
+        page.locator("#password").wait_for()
+
+    join(srv.accounts, "alex")
+    page.goto(base)
+    sign_in(page, "sam")
+    page.get_by_text("Otto").first.wait_for()
+    page.evaluate("navigator.serviceWorker.ready")
+    page.reload()
+    page.get_by_title("Sync and account").click()
+    page.get_by_text("Synced ").wait_for()
+    shot("sync")
+    page.goto(base + "#/")
+
+    # The sign-in runs out
+    page.context.clear_cookies()
+    page.reload()
+    banner.wait_for()
+    shot("signed-out")
+    check(tap(), "sign-in ran out: still opens, and counts")
+    page.get_by_role("link", name="Sign in").click()
+    sign_in(page, "sam")
+    page.wait_for_function("JSON.parse(localStorage['wooble:sync']).lastSyncAt > Date.now() - 2000")
+    page.wait_for_timeout(300)
+    check(len(on_server("1")["Otto"]["cursor"]["history"]) == taps() and not banner.is_visible(),
+          "signed in again: the stitch syncs")
+
+    # Signing out, with a stitch that hasn't synced
+    page.context.set_offline(True)
+    tap()
+    unsynced = taps()
+    page.context.set_offline(False)
+    page.goto(base + "account")
+    check(not any("account" in u or "join" in u for u in saved()), "the account pages aren't saved offline")
+    behind = len(on_server("1")["Otto"]["cursor"]["history"]) < unsynced
+    sign_out()
+    check(True, "signing out: the sign-in page, not the saved app")
+    # Before a first sync has said who this is
+    page.context.route("**/api/sync", lambda r: r.abort())
+    sign_in(page, "alex")
+    page.get_by_title("Sync and account").wait_for()
+    page.wait_for_timeout(500)
+    check(names() == [] and empty.is_visible(), "the next person never sees the last one's patterns, even before syncing")
+    page.context.unroute("**/api/sync")
+    page.reload()
+    empty.wait_for()
+    page.wait_for_function("JSON.parse(localStorage['wooble:sync'] || '{}').person === '2'")
+    check(on_server("2") == {}, "the next person has none of the last one's patterns, here or on the server")
+    page.context.set_offline(True)
+    page.reload()
+    empty.wait_for()
+    page.context.set_offline(False)
+    page.goto(base + "#/new")
+    page.locator("input[type=text]").fill("Alex's fox")
+    page.locator("textarea").fill(PATTERN)
+    page.get_by_text("Parse & start").click()
+    page.locator(".big-button").wait_for()
+    page.wait_for_timeout(3000)
+    sign_out()
+    sign_in(page, "sam")
+    page.get_by_text("Otto").first.wait_for()
+    page.wait_for_timeout(1000)
+    check(behind and taps() == unsynced == len(on_server("1")["Otto"]["cursor"]["history"]),
+          "back again: a stitch that hadn't synced is still there, and syncs")
+    check(set(on_server("2")) == {"Alex's fox"} and "Alex's fox" not in on_server("1") and len(names()) == len(on_server("1")),
+          "and nothing has crossed over")
+
+    # Someone else signs in without the first signing out
+    page.context.clear_cookies()
+    page.reload()
+    page.get_by_role("link", name="Sign in").click()
+    sign_in(page, "alex")
+    page.get_by_text("Alex's fox").wait_for()
+    check(len(names()) == 1 and set(on_server("2")) == {"Alex's fox"}, "someone else signing in straight after: still only their own")
 
 
 with socket.socket() as s:
@@ -255,8 +387,12 @@ with sync_playwright() as p:
         page = phone()
         page.set_default_timeout(8000)
         remove_files(page, base)
+        page = phone()
+        page.set_default_timeout(8000)
+        two_people(page, base)
     except Error as e:
         check(False, f"stopped: {e}")
+        print("  the page says:", page.locator("body").inner_text()[:300])
         if SHOTS:
             page.screenshot(path=f"{SHOTS}/stopped.png")
     browser.close()
