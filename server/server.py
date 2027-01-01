@@ -88,7 +88,7 @@ app = FastAPI(title="Crochet sync")
 # The last one added sees a request first.
 app.add_middleware(AccountGate, accounts=accounts, title="Crochet tracker", accent="#0070c9",
                    open={"/api/health"})
-app.add_middleware(McpRoute, server=mcp_server.build(), tokens=accounts, old_links=mcp_server.OldLinks())
+app.add_middleware(McpRoute, server=mcp_server.build(), tokens=accounts)
 logging.getLogger("uvicorn.access").addFilter(mcp_server.HideSecrets())
 
 

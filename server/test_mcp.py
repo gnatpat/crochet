@@ -24,11 +24,9 @@ def check(cond, msg):
 
 GOOD = "[HEAD]\n1: 6 sc in MR (6)\n2: 6 inc (12)"
 MISCOUNTED = "1: 6 sc in MR (6)\n2: 6 inc (13)"
-# Links from before people signed in, which are simpler to use here than OAuth.
-KEY, OTHER = "mcp_key_" + "a" * 16, "mcp_key_" + "b" * 16
 SAM, ALEX = join(srv.accounts, "sam"), join(srv.accounts, "alex")
-with store.db() as conn:
-    conn.executemany("INSERT INTO old_keys VALUES (?, ?)", [(KEY, "1"), (OTHER, "2")])
+# What a chat app has once each of them has connected it.
+KEY, OTHER = (srv.accounts.give("access", 3600, person=p, data={"client": "test", "scopes": []}) for p in "12")
 
 
 # --- patterns ---
@@ -84,12 +82,13 @@ t_saves()
 
 
 # --- endpoint ---
-def rpc(client, method, params=None, path=f"/mcp/{KEY}"):
-    return client.post(path, headers={"accept": "application/json, text/event-stream"}, follow_redirects=False,
+def rpc(client, method, params=None, path="/mcp", key=KEY):
+    who = {"authorization": f"Bearer {key}"} if key else {}
+    return client.post(path, headers={"accept": "application/json, text/event-stream", **who}, follow_redirects=False,
                        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
 
 def call(client, tool, key=KEY, **args):
-    r = rpc(client, "tools/call", {"name": tool, "arguments": args}, path=f"/mcp/{key}").json()["result"]
+    r = rpc(client, "tools/call", {"name": tool, "arguments": args}, key=key).json()["result"]
     return bool(r.get("isError")), r["content"][0]["text"]
 
 def synced(client, who):
@@ -97,13 +96,13 @@ def synced(client, who):
 
 def t_endpoint():
     with TestClient(srv.app) as client:
-        check(rpc(client, "ping").status_code == 200, "an old link: 200")
-        told = rpc(client, "ping", path="/mcp").headers["www-authenticate"]
-        check("http://localhost:8000/.well-known/oauth-protected-resource" in told, "no link: told how to sign in")
-        check(rpc(client, "ping", path=f"/mcp/{KEY}/").status_code == 200, "trailing slash: 200")
-        for path in ("/mcp", "/mcp/", "/mcp/short", f"/mcp/{KEY}/x", f"/mcp/{KEY}x"):
-            check(rpc(client, "ping", path=path).status_code == 401, f"{path}: 401")
-        check(client.get(f"/mcp/{KEY}").status_code == 405, "GET: refused, not held open")
+        check(rpc(client, "ping").status_code == 200, "a connected chat app: 200")
+        told = rpc(client, "ping", key="").headers["www-authenticate"]
+        check("http://localhost:8000/.well-known/oauth-protected-resource" in told, "no token: told how to sign in")
+        check(rpc(client, "ping", path="/mcp/").status_code == 200, "trailing slash: 200")
+        for path, key in (("/mcp", ""), ("/mcp/", ""), ("/mcp", "nope"), ("/mcp/old_sync_key", ""), (f"/mcp/{KEY}", "")):
+            check(rpc(client, "ping", path=path, key=key).status_code == 401, f"{path.replace(KEY, 'token')} {key}: 401")
+        check(client.get("/mcp", headers={"authorization": f"Bearer {KEY}"}).status_code == 405, "GET: refused, not held open")
         check(client.get("/", headers=SAM).status_code == 200 and client.get("/lib.js", headers=SAM).status_code == 200,
               "signed in: the app is served")
         out = client.get("/", headers={"accept": "text/html"})
@@ -192,7 +191,7 @@ t_files()
 
 
 def t_log():
-    for path, shown in ((f"/mcp/{KEY}", "/mcp/***"), (f"/?syncKey={KEY}&server=x", "syncKey=***&server=x")):
+    for path, shown in ((f"/mcp/{KEY}", "/mcp/***"), (f"/api/files/{KEY}?x=1", "/api/files/***?x=1")):
         rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
                                 ("127.0.0.1:1", "POST", path, "1.1", 200), None)
         for f in logging.getLogger("uvicorn.access").filters:

@@ -53,7 +53,8 @@ def init():
     FILES_DIR.mkdir(parents=True, exist_ok=True)
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE IF NOT EXISTS old_keys (key TEXT PRIMARY KEY, person TEXT NOT NULL)")
+        # The keys in links from before people signed in, which no longer work.
+        conn.execute("DROP TABLE IF EXISTS old_keys")
         if "sync_key" in {c["name"] for c in conn.execute("PRAGMA table_info(users)")}:
             _give_keys_to_people(conn)
         conn.execute(
@@ -91,7 +92,6 @@ def _give_keys_to_people(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE {table} RENAME COLUMN sync_key TO person")
     last = conn.execute("SELECT person FROM users ORDER BY updated_at DESC LIMIT 1").fetchone()
     if last:
-        conn.execute("INSERT INTO old_keys VALUES (?, '1')", (last["person"],))
         for table in tables:
             conn.execute(f"UPDATE {table} SET person = '1' WHERE person = ?", (last["person"],))
 
@@ -111,13 +111,6 @@ def _read(conn: sqlite3.Connection, person: str) -> list[dict]:
 def load_projects(person: str) -> list[dict]:
     with db() as conn:
         return _read(conn, person)
-
-
-def old_key_owner(key: str) -> Optional[str]:
-    """Whose connector link this was, /mcp/<sync key>, before people signed in."""
-    with db() as conn:
-        row = conn.execute("SELECT person FROM old_keys WHERE key = ?", (key,)).fetchone()
-    return row["person"] if row else None
 
 
 def update_projects(person: str, change: Callable[[list[dict]], list[dict]]) -> list[dict]:

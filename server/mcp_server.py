@@ -139,22 +139,13 @@ def build() -> MCPServer:
     return mcp
 
 
-class OldLinks:
-    """The first person's connector link from before people signed in,
-    /mcp/<sync key>. This and the old_keys table can go once they have reconnected."""
-
-    def who(self, token: str) -> str | None:
-        return store.old_key_owner(token)
-
-
 class HideSecrets(logging.Filter):
     """uvicorn's access log writes every URL to the journal; mask file
-    ids, and the sync keys in links shared before accounts. natpat-kit masks its own."""
+    ids. natpat-kit masks its own."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) == 5:
             url = re.sub(r"^/api/files/[^?]+", "/api/files/***", str(args[2]))
-            url = re.sub(r"(syncKey=)[^&]*", r"\1***", url)
             record.args = (*args[:2], url, *args[3:])
         return True

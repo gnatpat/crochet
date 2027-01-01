@@ -134,7 +134,9 @@ def t_old_file():
         store.init()
         check([p["id"] for p in store.load_projects("1")] == ["mine"], f"old file, {start} start: the key last used is person 1")
         check(store.attachments("1")["mine"][0]["name"] == "a.pdf", f"old file, {start} start: with its files")
-        check(store.old_key_owner(main) == "1" and store.old_key_owner(other) is None, f"old file, {start} start: only its link works")
+        check(not sqlite3.connect(old).execute("SELECT 1 FROM sqlite_master WHERE name = 'old_keys'").fetchall(), f"old file, {start} start: the old keys are gone")
+        with store.db() as conn:                # as the version before this left it
+            conn.execute("CREATE TABLE old_keys (key TEXT PRIMARY KEY, person TEXT NOT NULL)")
     check([p["id"] for p in store.load_projects(other)] == ["x"], "old file: another key's patterns are kept, for nobody")
     check(store.load_projects("2") == [], "old file: the second person starts with nothing")
     store.DB_PATH = real

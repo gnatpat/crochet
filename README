@@ -10,8 +10,7 @@ for someone new (see gnatpat/natpat-accounts).
 
 To connect ChatGPT, add https://natpat.net/crochet/mcp there as a custom connector
 (MCP server) with OAuth, and sign in. Your account, on the app's sync page (the
-cloud), shows what is connected. An old link with a sync key in it works as the first
-person until OldLinks is taken out of server/mcp_server.py.
+cloud), shows what is connected.
 
 Attachments: 📎 on the counting screen opens a pattern's PDFs and photos in the
 app, where you last left off. Add them there, or let ChatGPT attach the PDF along
