@@ -3,10 +3,10 @@ A tiny vibe-coded app to help me count stitches while I learn to crochet.
 Adding patterns: type or paste one in the app's own syntax, convert one with an
 OpenRouter key ("Convert with AI"), or connect ChatGPT and give it a PDF.
 
-Everyone signs in with their own name and password and has their own patterns, which
-sync to each device they sign in on. It works without signal, and if a sign-in runs
-out, and syncs later. On the server, "npd run crochet invite sam" prints a one-time
-link for someone new; people, reset and remove are the others.
+Everyone signs in with their natpat.net login and has their own patterns, which sync to
+each device they sign in on. It works without signal, and if a sign-in runs out, and
+syncs later. On the server, "npd run accounts invite sam crochet" prints a one-time link
+for someone new (see gnatpat/natpat-accounts).
 
 To connect ChatGPT, add https://natpat.net/crochet/mcp there as a custom connector
 (MCP server) with OAuth, and sign in. Your account, on the app's sync page (the

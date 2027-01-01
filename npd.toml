@@ -71,6 +71,17 @@ CROCHET_DB = "$NPD_DATA_DIR/crochet.db"
 ACCOUNTS_DB = "$NPD_DATA_DIR/accounts.db"
 # What the links to join, and the connector's address, start with.
 PUBLIC_URL = "$NPD_PUBLIC_URL"
+# People sign in with the one login for all the apps (gnatpat/natpat-accounts), which also
+# says who may use this one. Without these the app keeps its own passwords: see "Signing in
+# somewhere else" in natpat-kit's README.
+SIGN_IN_AT = "https://natpat.net/accounts"
+SIGN_IN_ID = "crochet"
+SIGN_IN_GROUP = "crochet"
+SIGN_IN_ADDS_PEOPLE = "1"
+SIGN_OUT_AT = "https://natpat.net/accounts/logout?rd=https://natpat.net/crochet/"
+
+[secrets]
+SIGN_IN_SECRET = "from `npd run accounts add-app crochet ...`"
 
 [backup]
 # Nightly, encrypted, to the server's restic storage. The whole data folder,
