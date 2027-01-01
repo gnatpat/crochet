@@ -567,8 +567,8 @@ wheels = [
 
 [[package]]
 name = "natpat-kit"
-version = "0.3.0"
-source = { git = "https://github.com/gnatpat/natpat-kit#9ac48beb3f57f19dea537da6750ed736bb2741be" }
+version = "0.3.2"
+source = { git = "https://github.com/gnatpat/natpat-kit#5956aa58e968660b346bc8d07d48cff5552432cc" }
 dependencies = [
     { name = "starlette" },
 ]
